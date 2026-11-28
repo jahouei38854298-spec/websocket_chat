@@ -1,0 +1,1199 @@
+
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>پیام‌رسان WebSocket</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: Tahoma, Arial, sans-serif;
+            background: #f2f4f7;
+            margin: 0;
+            padding: 20px;
+            color: #333;
+        }
+
+        .container {
+            max-width: 850px;
+            margin: auto;
+            background: white;
+            padding: 20px;
+            border-radius: 12px;
+            box-shadow: 0 3px 12px rgba(0, 0, 0, 0.08);
+        }
+
+        h2 {
+            text-align: center;
+            color: #2457a6;
+        }
+
+        .section {
+            margin-bottom: 20px;
+            padding: 15px;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+        }
+
+        input {
+            width: 100%;
+            padding: 12px;
+            margin: 7px 0;
+            border: 1px solid #ccc;
+            border-radius: 6px;
+            font-family: inherit;
+            font-size: 14px;
+        }
+
+        button {
+            padding: 10px 16px;
+            margin: 5px 2px;
+            border: none;
+            border-radius: 6px;
+            background: #2463c5;
+            color: white;
+            cursor: pointer;
+            font-family: inherit;
+        }
+
+        button:hover {
+            background: #174b9b;
+        }
+
+        button:disabled {
+            background: #999;
+            cursor: not-allowed;
+        }
+
+        .danger {
+            background: #dc3545;
+        }
+
+        .danger:hover {
+            background: #b02a37;
+        }
+
+        .success {
+            background: #198754;
+        }
+
+        .success:hover {
+            background: #146c43;
+        }
+
+        #status {
+            padding: 10px;
+            background: #eee;
+            border-radius: 6px;
+            margin-top: 10px;
+        }
+
+        #online-users {
+            padding: 10px;
+            min-height: 40px;
+            background: #f8f9fa;
+            border-radius: 6px;
+        }
+
+        #messages {
+            height: 350px;
+            overflow-y: auto;
+            padding: 12px;
+            background: #f8f9fa;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+        }
+
+        .message {
+            padding: 10px;
+            margin: 8px 0;
+            background: white;
+            border-radius: 7px;
+            border-right: 4px solid #2463c5;
+            overflow-wrap: anywhere;
+        }
+
+        .message-title {
+            font-weight: bold;
+            color: #2457a6;
+            margin-bottom: 5px;
+        }
+
+        .message-time {
+            font-size: 11px;
+            color: #888;
+            margin-top: 6px;
+        }
+
+        /* وضعیت ارسال، تحویل و خوانده‌شدن پیام */
+        .message-status {
+            margin-right: 5px;
+            font-weight: bold;
+            color: #888;
+        }
+
+        /* وضعیت پیام خوانده‌شده */
+        .message-status[data-status="read"] {
+            color: #16a34a;
+        }
+
+        .conversation-title {
+            padding: 10px;
+            margin: 15px 0 8px;
+            background: #e8eef8;
+            color: #2457a6;
+            font-weight: bold;
+            border-radius: 6px;
+        }
+
+        .system-message {
+            color: #777;
+            text-align: center;
+            padding: 8px;
+            font-size: 13px;
+        }
+
+        .send-area {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+        }
+
+        .send-area input {
+            flex: 1;
+        }
+
+        .send-area button {
+            white-space: nowrap;
+        }
+    </style>
+
+</head>
+
+<body>
+
+    <div class="container">
+
+        <h2>پیام‌رسان WebSocket</h2>
+
+        <!-- بخش ورود کاربران -->
+
+        <div class="section">
+
+            <h3>ورود به حساب کاربری</h3>
+
+            <input
+                type="text"
+                id="username"
+                placeholder="نام کاربری"
+            >
+
+            <input
+                type="password"
+                id="password"
+                placeholder="رمز عبور"
+            >
+
+            <button onclick="login()" class="success">
+                ورود
+            </button>
+
+            <button onclick="logout()" class="danger">
+                خروج
+            </button>
+
+        </div>
+
+        <!-- بخش اتصال WebSocket -->
+
+        <div class="section">
+
+            <h3>اتصال به پیام‌رسان</h3>
+
+            <button
+                id="connect-button"
+                onclick="connect()"
+            >
+                اتصال
+            </button>
+
+            <button
+                id="disconnect-button"
+                onclick="disconnect()"
+                class="danger"
+            >
+                قطع اتصال
+            </button>
+
+            <div id="status">
+                وضعیت: متصل نیستید
+            </div>
+
+        </div>
+
+        <!-- کاربران آنلاین -->
+
+        <div class="section">
+
+            <h3>کاربران آنلاین</h3>
+
+            <div id="online-users">
+                هنوز کاربری آنلاین نیست.
+            </div>
+
+        </div>
+
+        <!-- بخش ارسال پیام -->
+
+        <div class="section">
+
+            <h3>ارسال پیام خصوصی</h3>
+
+            <input
+                type="text"
+                id="target"
+                placeholder="نام کاربری گیرنده"
+            >
+
+            <div class="send-area">
+
+                <input
+                    type="text"
+                    id="message"
+                    placeholder="متن پیام را وارد کنید"
+                >
+
+                <button onclick="sendMessage()">
+                    ارسال
+                </button>
+
+            </div>
+
+        </div>
+
+        <!-- نمایش پیام‌ها -->
+
+        <div class="section">
+
+            <h3>پیام‌ها</h3>
+
+            <div id="messages"></div>
+
+        </div>
+
+    </div>
+
+    <script>
+
+        // آدرس سرور FastAPI
+
+        const API_URL = "http://127.0.0.1:8002";
+
+        // آدرس WebSocket
+
+        const WS_URL = "ws://127.0.0.1:8002/ws";
+
+
+        // متغیر اتصال WebSocket
+
+        let socket = null;
+
+
+        // اطلاعات کاربر واردشده
+
+        let currentUser = null;
+
+
+        // شناسه پیام‌های دریافت‌شده
+
+        let receivedMessages = new Set();
+
+
+        // شناسه پیام‌هایی که تأیید خواندن آن‌ها ارسال شده است
+
+        let readSentMessages = new Set();
+
+
+        // نمایش وضعیت اتصال
+
+        function setStatus(message) {
+
+            document.getElementById("status").textContent =
+                "وضعیت: " + message;
+
+        }
+
+
+        // نمایش پیام متنی ساده
+
+        function addMessage(message) {
+
+            const messagesBox =
+                document.getElementById("messages");
+
+            const div = document.createElement("div");
+
+            div.className = "system-message";
+
+            div.textContent = message;
+
+            messagesBox.appendChild(div);
+
+            messagesBox.scrollTop =
+                messagesBox.scrollHeight;
+
+        }
+
+
+        // نمایش یک پیام دریافتی یا ذخیره شده
+
+        function displayMessage(message) {
+
+            const messagesBox =
+                document.getElementById("messages");
+
+            const div = document.createElement("div");
+
+            div.className = "message";
+
+
+            // ذخیره شناسه پیام برای شناسایی آن هنگام دریافت رسید
+
+            if (message.id) {
+
+                div.dataset.messageId = message.id;
+
+            }
+
+
+            // تشخیص پیام ارسالی توسط کاربر فعلی
+
+            const isOutgoing =
+                currentUser &&
+                Number(message.sender_id) ===
+                Number(currentUser.user_id);
+
+
+            // نام و نام کاربری فرستنده
+
+            const title = document.createElement("div");
+
+            title.className = "message-title";
+
+            title.textContent =
+                (message.full_name || message.username || "کاربر") +
+                " (" + (message.username || "نامشخص") + ")";
+
+
+            // محتوای پیام
+
+            const content = document.createElement("div");
+
+            content.textContent = message.content || "";
+
+
+            // زمان ارسال پیام
+
+            const time = document.createElement("div");
+
+            time.className = "message-time";
+
+            if (message.created_at) {
+
+                const date = new Date(message.created_at);
+
+                if (!isNaN(date.getTime())) {
+
+                    time.textContent =
+                        date.toLocaleString("fa-IR");
+
+                }
+
+            }
+
+
+            // نمایش وضعیت واقعی پیام‌های ارسالی
+
+            if (isOutgoing) {
+
+                const status = document.createElement("span");
+
+                status.className = "message-status";
+
+                const deliveryStatus =
+                    message.delivery_status || "sent";
+
+
+                // ذخیره وضعیت پیام
+
+                status.dataset.status = deliveryStatus;
+
+
+                // تعیین تعداد تیک‌ها
+
+                if (deliveryStatus === "read") {
+
+                    status.textContent = " ✓✓";
+
+                }
+
+                else if (deliveryStatus === "delivered") {
+
+                    status.textContent = " ✓✓";
+
+                }
+
+                else {
+
+                    status.textContent = " ✓";
+
+                }
+
+
+                time.appendChild(status);
+
+            }
+
+
+            div.appendChild(title);
+
+            div.appendChild(content);
+
+            div.appendChild(time);
+
+            messagesBox.appendChild(div);
+
+            messagesBox.scrollTop =
+                messagesBox.scrollHeight;
+
+        }
+
+
+        // به‌روزرسانی وضعیت تیک یک پیام
+        function updateMessageStatus(messageId, statusValue) {
+
+            // پیدا کردن پیام بر اساس شناسه
+
+            const messageElement = document.querySelector(
+                `.message[data-message-id="${messageId}"]`
+            );
+
+
+            // اگر پیام پیدا نشد، ادامه نده
+
+            if (!messageElement) {
+
+                return;
+
+            }
+
+
+            // پیدا کردن علامت وضعیت پیام
+
+            const status =
+                messageElement.querySelector(".message-status");
+
+
+            // اگر پیام متعلق به کاربر فعلی نیست، ادامه نده
+
+            if (!status) {
+
+                return;
+
+            }
+
+
+            // جلوگیری از برگشت وضعیت خوانده‌شده به وضعیت قبلی
+
+            if (status.dataset.status === "read") {
+
+                return;
+
+            }
+
+
+            // به‌روزرسانی وضعیت تحویل یا خوانده‌شدن
+
+            if (
+                statusValue === "delivered" ||
+                statusValue === "read"
+            ) {
+
+                status.dataset.status = statusValue;
+
+                status.textContent = " ✓✓";
+
+            }
+
+        }
+
+
+        // علامت‌گذاری پیام‌های دریافت‌شده به‌عنوان خوانده‌شده
+
+        function markVisibleMessagesAsRead() {
+
+            // بررسی اتصال WebSocket و فعال بودن صفحه
+
+            if (
+                !socket ||
+                socket.readyState !== WebSocket.OPEN ||
+                document.visibilityState !== "visible" ||
+                !document.hasFocus()
+            ) {
+
+                return;
+
+            }
+
+
+            // بررسی پیام‌های دریافت‌شده
+
+            receivedMessages.forEach(function(messageId) {
+
+                // جلوگیری از ارسال تأیید تکراری
+
+                if (!readSentMessages.has(messageId)) {
+
+                    socket.send(JSON.stringify({
+
+                        type: "message_read",
+
+                        message_id: messageId
+
+                    }));
+
+                    // ثبت شناسه پیام به‌عنوان تأیید ارسال‌شده
+
+                    readSentMessages.add(messageId);
+
+                }
+
+            });
+
+        }
+
+
+        // نمایش عنوان گفت‌وگو
+
+        function displayConversationTitle(data) {
+
+            const messagesBox =
+                document.getElementById("messages");
+
+            const div = document.createElement("div");
+
+            div.className = "conversation-title";
+
+
+            let title = "";
+
+            if (data.conversation_type === "private") {
+
+                title =
+                    "گفت‌وگو با: " +
+                    (data.other_full_name || data.other_username);
+
+            } else {
+
+                title = data.title || "گروه";
+
+            }
+
+            div.textContent = title;
+
+            messagesBox.appendChild(div);
+
+        }
+
+
+        // ورود کاربر
+
+        async function login() {
+
+            const username =
+                document.getElementById("username").value.trim();
+
+            const password =
+                document.getElementById("password").value;
+
+
+            if (!username || !password) {
+
+                alert("نام کاربری و رمز عبور را وارد کنید");
+
+                return;
+
+            }
+
+
+            try {
+
+                const response = await fetch(
+                    API_URL + "/login",
+                    {
+                        method: "POST",
+
+                        headers: {
+                            "Content-Type": "application/json"
+                        },
+
+                        credentials: "include",
+
+                        body: JSON.stringify({
+                            username: username,
+                            password: password
+                        })
+                    }
+                );
+
+
+                const data = await response.json();
+
+
+                if (!response.ok) {
+
+                    alert(
+                        data.detail || "ورود ناموفق بود"
+                    );
+
+                    return;
+
+                }
+
+
+                alert("ورود با موفقیت انجام شد");
+
+                setStatus("وارد حساب کاربری شدید");
+
+
+            } catch (error) {
+
+                console.error("خطای ورود:", error);
+
+                alert("ارتباط با سرور برقرار نشد");
+
+            }
+
+        }
+
+
+        // اتصال کاربر به WebSocket
+
+        async function connect() {
+
+            if (
+                socket &&
+                socket.readyState !== WebSocket.CLOSED
+            ) {
+
+                alert("اتصال قبلاً برقرار شده است");
+
+                return;
+
+            }
+
+
+            try {
+
+                // بررسی ورود کاربر
+
+                const response = await fetch(
+                    API_URL + "/me",
+                    {
+                        method: "GET",
+                        credentials: "include"
+                    }
+                );
+
+
+                if (!response.ok) {
+
+                    alert("ابتدا وارد حساب کاربری شوید");
+
+                    return;
+
+                }
+
+
+                // دریافت اطلاعات کاربر فعلی
+
+                const userData = await response.json();
+
+                // ذخیره اطلاعات کاربر
+
+                currentUser = userData;
+
+
+                // پاک کردن شناسه‌های رسید قبلی
+
+                receivedMessages.clear();
+
+                readSentMessages.clear();
+
+
+                // ایجاد اتصال WebSocket
+
+                socket = new WebSocket(WS_URL);
+
+
+                // هنگام برقراری اتصال
+
+                socket.onopen = function() {
+
+                    setStatus("اتصال برقرار شد");
+
+                    document.getElementById(
+                        "connect-button"
+                    ).disabled = true;
+
+
+                    // پاک کردن پیام‌های قبلی صفحه
+
+                    document.getElementById(
+                        "messages"
+                    ).innerHTML = "";
+
+
+                    addMessage("اتصال به پیام‌رسان برقرار شد");
+
+                };
+
+
+                // دریافت اطلاعات از سرور
+
+                socket.onmessage = function(event) {
+
+                    let data;
+
+                    try {
+
+                        data = JSON.parse(event.data);
+
+                    } catch (error) {
+
+                        addMessage(event.data);
+
+                        return;
+
+                    }
+
+
+                    // نمایش کاربران آنلاین
+
+                    if (data.type === "online_users") {
+
+                        const onlineBox =
+                            document.getElementById("online-users");
+
+                        onlineBox.textContent =
+                            data.users.length
+                                ? data.users.join(" ، ")
+                                : "هیچ کاربری آنلاین نیست";
+
+                    }
+
+
+                    // دریافت تاریخچه پیام‌ها
+
+                    else if (data.type === "message_history") {
+
+                        displayConversationTitle(data);
+
+                        if (Array.isArray(data.messages)) {
+
+                            data.messages.forEach(function(message) {
+
+                                // نمایش پیام تاریخچه
+
+                                displayMessage(message);
+
+
+                                // شناسایی پیام‌های ارسال‌شده توسط دیگران
+
+                                if (
+                                    currentUser &&
+                                    message.sender_id !== currentUser.user_id &&
+                                    message.id
+                                ) {
+
+                                    // ذخیره شناسه پیام دریافتی
+
+                                    receivedMessages.add(message.id);
+
+                                }
+
+                            });
+
+
+                            // ارسال رسید خواندن برای پیام‌های تاریخچه
+
+                            markVisibleMessagesAsRead();
+
+                        }
+
+                    }
+
+
+                    // دریافت تأیید ارسال پیام توسط فرستنده
+
+                    else if (data.type === "message_sent") {
+
+                        displayMessage(data);
+
+                    }
+
+
+                    // دریافت پیام جدید
+
+                    else if (data.type === "new_message") {
+
+                        // نمایش پیام دریافتی
+
+                        displayMessage(data);
+
+
+                        // ذخیره شناسه پیام دریافتی
+
+                        if (data.id) {
+
+                            receivedMessages.add(data.id);
+
+                        }
+
+
+                        // بررسی اتصال WebSocket
+
+                        if (
+                            data.id &&
+                            socket &&
+                            socket.readyState === WebSocket.OPEN
+                        ) {
+
+                            // تأیید تحویل پیام
+
+                            socket.send(JSON.stringify({
+
+                                type: "message_delivered",
+
+                                message_id: data.id
+
+                            }));
+
+                        }
+
+
+                        // بررسی و ارسال تأیید خواندن پیام‌ها
+
+                        markVisibleMessagesAsRead();
+
+                    }
+
+
+                    // دریافت تأییدیه تحویل پیام توسط فرستنده
+
+                    else if (data.type === "message_delivered") {
+
+                        updateMessageStatus(
+                            data.message_id,
+                            "delivered"
+                        );
+
+                    }
+
+
+                    // دریافت تأییدیه خوانده‌شدن پیام
+
+                    else if (data.type === "message_read") {
+
+                        updateMessageStatus(
+                            data.message_id,
+                            "read"
+                        );
+
+                    }
+
+
+                    // سایر پیام‌های سرور
+
+                    else {
+
+                        addMessage(event.data);
+
+                    }
+
+                };
+
+
+                // هنگام قطع اتصال
+
+                socket.onclose = function() {
+
+                    setStatus("اتصال قطع شد");
+
+                    document.getElementById(
+                        "connect-button"
+                    ).disabled = false;
+
+                    socket = null;
+
+                };
+
+
+                // هنگام بروز خطای WebSocket
+
+                socket.onerror = function(error) {
+
+                    console.error(
+                        "خطای WebSocket:",
+                        error
+                    );
+
+                    setStatus("خطا در اتصال");
+
+                };
+
+
+            } catch (error) {
+
+                console.error("خطای اتصال:", error);
+
+                alert("ارتباط با سرور برقرار نشد");
+
+            }
+
+        }
+
+
+        // ارسال پیام خصوصی
+
+        function sendMessage() {
+
+            // دریافت نام گیرنده
+
+            const target =
+                document.getElementById("target").value.trim();
+
+
+            // دریافت فیلد متن پیام
+
+            const input =
+                document.getElementById("message");
+
+
+            // دریافت متن پیام
+
+            const message = input.value.trim();
+
+
+            // بررسی خالی نبودن نام گیرنده و پیام
+
+            if (!target || !message) {
+
+                alert("نام گیرنده و متن پیام را وارد کنید");
+
+                return;
+
+            }
+
+
+            // بررسی وضعیت اتصال WebSocket
+
+            if (
+                !socket ||
+                socket.readyState !== WebSocket.OPEN
+            ) {
+
+                alert(
+                    "اتصال به پیام‌رسان برقرار نیست. دوباره متصل شوید."
+                );
+
+                return;
+
+            }
+
+
+            // آماده‌سازی اطلاعات پیام
+
+            const data = {
+
+                target: target,
+
+                message: message
+
+            };
+
+
+            // تلاش برای ارسال پیام
+
+            try {
+
+                socket.send(JSON.stringify(data));
+
+                // پاک کردن فیلد پیام پس از ارسال موفق
+
+                input.value = "";
+
+            }
+
+
+            // مدیریت خطای احتمالی هنگام ارسال
+
+            catch (error) {
+
+                console.error(
+                    "خطا در ارسال پیام:",
+                    error
+                );
+
+                alert("ارسال پیام با خطا مواجه شد");
+
+            }
+
+        }
+
+
+        // قطع اتصال WebSocket
+
+        function disconnect() {
+
+            if (socket) {
+
+                socket.close();
+
+                socket = null;
+
+            }
+
+            setStatus("اتصال قطع شد");
+
+            document.getElementById(
+                "connect-button"
+            ).disabled = false;
+
+        }
+
+
+        // خروج کاربر
+
+        async function logout() {
+
+            // قطع اتصال WebSocket
+
+            disconnect();
+
+
+            try {
+
+                const response = await fetch(
+                    API_URL + "/logout",
+                    {
+                        method: "POST",
+                        credentials: "include"
+                    }
+                );
+
+
+                if (response.ok) {
+
+                    alert("از حساب کاربری خارج شدید");
+
+                } else {
+
+                    alert("خروج از حساب با مشکل مواجه شد");
+
+                }
+
+
+            } catch (error) {
+
+                console.error("خطای خروج:", error);
+
+                alert("ارتباط با سرور برقرار نشد");
+
+            }
+
+
+            // پاک کردن کاربران آنلاین
+
+            document.getElementById(
+                "online-users"
+            ).textContent = "هنوز کاربری آنلاین نیست";
+
+
+            // پاک کردن پیام‌های صفحه
+
+            document.getElementById(
+                "messages"
+            ).innerHTML = "";
+
+
+            // پاک کردن اطلاعات کاربر
+
+            currentUser = null;
+
+            receivedMessages.clear();
+
+            readSentMessages.clear();
+
+
+            setStatus("از حساب خارج شدید");
+
+        }
+
+
+        // ارسال پیام با کلید Enter
+
+        document.getElementById("message").addEventListener(
+            "keydown",
+            function(event) {
+
+                if (event.key === "Enter") {
+
+                    sendMessage();
+
+                }
+
+            }
+        );
+
+
+        // بررسی فعال شدن دوباره تب پیام‌رسان
+
+        document.addEventListener(
+            "visibilitychange",
+            function() {
+
+                if (document.visibilityState === "visible") {
+
+                    markVisibleMessagesAsRead();
+
+                }
+
+            }
+        );
+
+
+        // بررسی فعال شدن دوباره پنجره مرورگر
+
+        window.addEventListener(
+            "focus",
+            function() {
+
+                markVisibleMessagesAsRead();
+
+            }
+        );
+
+
+    </script>
+
+</body>
+
+</html>
