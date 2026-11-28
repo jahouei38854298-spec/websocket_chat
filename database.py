@@ -136,6 +136,82 @@ def get_user_by_username(username):
         connection.close()
 
 
+
+
+# دریافت فهرست تمام کاربران ثبت‌نام‌شده همراه آخرین بازدید
+def get_all_users():
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    username,
+                    full_name,
+                    last_seen
+                FROM users
+                ORDER BY username
+                """
+            )
+
+            results = cursor.fetchall()
+
+            users = []
+
+            for row in results:
+
+                users.append({
+                    "id": row[0],
+                    "username": row[1],
+                    "full_name": row[2],
+                    "last_seen": row[3]
+                })
+
+            return users
+
+    finally:
+
+        connection.close()
+
+
+# ثبت زمان آخرین بازدید کاربر
+def update_last_seen(username):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE users
+                SET last_seen = NOW()
+                WHERE username = %s
+                """,
+                (username,)
+            )
+
+        connection.commit()
+
+    except Exception:
+
+        connection.rollback()
+
+        raise
+
+    finally:
+
+        connection.close()
+
+
+
+
 # پیدا کردن گفت‌وگوی خصوصی بین دو کاربر
 def get_private_conversation(user1_id, user2_id):
 

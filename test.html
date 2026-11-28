@@ -785,19 +785,85 @@
                     }
 
 
-                    // نمایش کاربران آنلاین
+                    
+                    // نمایش وضعیت آنلاین، آفلاین و آخرین بازدید کاربران
 
                     if (data.type === "online_users") {
 
                         const onlineBox =
                             document.getElementById("online-users");
 
-                        onlineBox.textContent =
-                            data.users.length
-                                ? data.users.join(" ، ")
-                                : "هیچ کاربری آنلاین نیست";
+                        // پاک کردن فهرست قبلی
+                        onlineBox.replaceChildren();
+
+                        if (Array.isArray(data.users) && data.users.length > 0) {
+
+                            data.users.forEach(function(user) {
+
+                                // ساخت ردیف کاربر
+                                const userRow = document.createElement("div");
+
+                                userRow.className = "user-status";
+
+                                // نمایش نام کامل و نام کاربری
+                                const userName = document.createElement("span");
+
+                                userName.textContent =
+                                    user.full_name + " (" + user.username + ")";
+
+                                // ساخت بخش وضعیت کاربر
+                                const status = document.createElement("span");
+
+                                // بررسی وضعیت اتصال کاربر
+                                if (user.is_online) {
+
+                                    status.textContent = "آنلاین";
+
+                                    status.className = "user-online";
+
+                                }
+
+                                // کاربر آفلاین است و سابقه بازدید دارد
+                                else if (user.last_seen) {
+
+                                    const lastSeenDate =
+                                        new Date(user.last_seen);
+
+                                    status.textContent =
+                                        "آخرین بازدید: " +
+                                        lastSeenDate.toLocaleString("fa-IR");
+
+                                    status.className = "user-offline";
+
+                                }
+
+                                // کاربر هنوز سابقه بازدید ندارد
+                                else {
+
+                                    status.textContent =
+                                        "هنوز فعالیتی ثبت نشده است";
+
+                                    status.className = "user-offline";
+
+                                }
+
+                                userRow.appendChild(userName);
+
+                                userRow.appendChild(status);
+
+                                onlineBox.appendChild(userRow);
+
+                            });
+
+                        } else {
+
+                            onlineBox.textContent =
+                                "هنوز کاربری ثبت‌نام نکرده است.";
+
+                        }
 
                     }
+
 
 
                     // دریافت تاریخچه پیام‌ها
