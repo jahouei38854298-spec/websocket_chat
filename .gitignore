@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+venv/
+venv_old/
+
+# Environment variables and secrets
+.env
+.env.*
+
+# IDE
+.vscode/
+
+# Logs
+*.log
+
+# Backup files
+*_backup.py
+*_before_*.py
+*.backup
+*.old
+
+# Temporary and database files
+*.sql
+*.sqlite3
+*.db
+
+# OS files
+.DS_Store
+
+# Sensitive session data
+cookies.txt
+
+# Corrupted temporary files
+database_corrupted.py.txt
