@@ -35,6 +35,8 @@ from database import (
     delete_expired_messages,
     register_user,
     get_user_by_username,
+    get_all_users,
+    update_last_seen,
     mark_message_delivered,
     mark_message_read,
     get_message_sender_info,
@@ -353,21 +355,50 @@ connected_clients = {}
 pending_deliveries = {}
 
 
-# ==========================================
-# 15. ارسال فهرست کاربران آنلاین
-# ==========================================
 
+# ارسال فهرست تمام کاربران همراه وضعیت آنلاین و آخرین بازدید
 async def send_online_users():
 
-    online_users = list(
+    # دریافت کاربران ثبت‌نام‌شده از دیتابیس
+    all_users = await asyncio.to_thread(
+        get_all_users
+    )
+
+    # دریافت نام کاربران متصل
+    online_usernames = set(
         connected_clients.keys()
     )
 
+    # آماده‌سازی اطلاعات کاربران
+    users_data = []
+
+    for user in all_users:
+
+        # دریافت زمان آخرین بازدید
+        last_seen = user["last_seen"]
+
+        # تبدیل تاریخ به رشته قابل ارسال در JSON
+        if last_seen is not None:
+
+            last_seen = last_seen.isoformat()
+
+        users_data.append({
+            "id": user["id"],
+            "username": user["username"],
+            "full_name": user["full_name"],
+            "is_online": (
+                user["username"] in online_usernames
+            ),
+            "last_seen": last_seen
+        })
+
+    # آماده‌سازی پیام ارسالی
     data = {
         "type": "online_users",
-        "users": online_users
+        "users": users_data
     }
 
+    # ارسال فهرست برای کاربران متصل
     for client in list(
         connected_clients.values()
     ):
@@ -387,6 +418,7 @@ async def send_online_users():
         ):
 
             continue
+
 
 
 # ==========================================
@@ -1180,6 +1212,7 @@ async def websocket_endpoint(websocket: WebSocket):
             f"{username} قطع شد"
         )
 
+    
     finally:
 
         # حذف اتصال فقط در صورتی که متعلق به همین WebSocket باشد
@@ -1190,6 +1223,26 @@ async def websocket_endpoint(websocket: WebSocket):
                 username,
                 None
             )
+
+            # ثبت زمان آخرین بازدید کاربر در دیتابیس
+
+            try:
+
+                await asyncio.to_thread(
+                    update_last_seen,
+                    username
+                )
+
+                print(
+                    f"آخرین بازدید {username} ثبت شد."
+                )
+
+            except Exception as error:
+
+                print(
+                    f"خطا در ثبت آخرین بازدید {username}:",
+                    error
+                )
 
             # حذف تأییدهای مربوط به این اتصال
 
@@ -1213,6 +1266,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 f"اتصال {username} از فهرست آنلاین حذف شد."
             )
 
-            # به‌روزرسانی کاربران آنلاین
+            # به‌روزرسانی وضعیت کاربران
 
             await send_online_users()
+
