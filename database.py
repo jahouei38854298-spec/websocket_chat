@@ -1536,3 +1536,305 @@ def add_group_members(conversation_id, actor_id, member_ids):
     finally:
 
         connection.close()
+
+
+
+# ==========================================
+# امکانات مدیریت اعلان‌ها
+# ==========================================
+
+# ایجاد اعلان برای یک کاربر
+
+def create_notification(
+    recipient_id,
+    sender_id,
+    conversation_id,
+    message_id,
+    notification_type,
+    message_preview
+):
+
+    allowed_types = {
+        "private_message",
+        "group_message",
+        "attachment"
+    }
+
+    if notification_type not in allowed_types:
+        raise ValueError("Invalid notification type.")
+
+    message_preview = str(message_preview)[:255]
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                INSERT INTO notifications (
+                    recipient_id,
+                    sender_id,
+                    conversation_id,
+                    message_id,
+                    notification_type,
+                    message_preview
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+
+                ON DUPLICATE KEY UPDATE
+                    id = LAST_INSERT_ID(id)
+                """,
+                (
+                    recipient_id,
+                    sender_id,
+                    conversation_id,
+                    message_id,
+                    notification_type,
+                    message_preview
+                )
+            )
+
+            notification_id = cursor.lastrowid
+
+        connection.commit()
+
+        return notification_id
+
+    except Exception:
+
+        connection.rollback()
+        raise
+
+    finally:
+
+        connection.close()
+
+
+# دریافت اعلان‌های یک کاربر
+
+def get_user_notifications(
+    user_id,
+    limit=50,
+    offset=0,
+    unread_only=False
+):
+
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            query = """
+                SELECT
+                    n.id,
+                    n.recipient_id,
+                    n.sender_id,
+                    n.conversation_id,
+                    n.message_id,
+                    n.notification_type,
+                    n.message_preview,
+                    n.created_at,
+                    n.read_at,
+                    s.username,
+                    s.full_name,
+                    c.conversation_type,
+                    c.title
+
+                FROM notifications n
+
+                LEFT JOIN users s
+                    ON s.id = n.sender_id
+
+                INNER JOIN conversations c
+                    ON c.id = n.conversation_id
+
+                WHERE n.recipient_id = %s
+            """
+
+            params = [user_id]
+
+            if unread_only:
+                query += " AND n.read_at IS NULL"
+
+            query += """
+                ORDER BY n.created_at DESC, n.id DESC
+                LIMIT %s OFFSET %s
+            """
+
+            params.extend([limit, offset])
+
+            cursor.execute(query, tuple(params))
+
+            rows = cursor.fetchall()
+
+            notifications = []
+
+            for row in rows:
+
+                notifications.append({
+                    "id": row[0],
+                    "recipient_id": row[1],
+                    "sender_id": row[2],
+                    "conversation_id": row[3],
+                    "message_id": row[4],
+                    "notification_type": row[5],
+                    "message_preview": row[6],
+                    "created_at": row[7],
+                    "read_at": row[8],
+                    "sender_username": row[9],
+                    "sender_full_name": row[10],
+                    "conversation_type": row[11],
+                    "conversation_title": row[12],
+                    "is_read": row[8] is not None
+                })
+
+            return notifications
+
+    finally:
+
+        connection.close()
+
+
+# شمارش اعلان‌های خوانده‌نشده
+
+def get_unread_notification_count(user_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT COUNT(*)
+                FROM notifications
+                WHERE recipient_id = %s
+                  AND read_at IS NULL
+                """,
+                (user_id,)
+            )
+
+            row = cursor.fetchone()
+
+            return row[0]
+
+    finally:
+
+        connection.close()
+
+
+# خوانده‌شده کردن یک اعلان
+
+def mark_notification_read(notification_id, user_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE notifications
+                SET read_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                  AND recipient_id = %s
+                  AND read_at IS NULL
+                """,
+                (notification_id, user_id)
+            )
+
+            affected_rows = cursor.rowcount
+
+        connection.commit()
+
+        return affected_rows > 0
+
+    except Exception:
+
+        connection.rollback()
+        raise
+
+    finally:
+
+        connection.close()
+
+
+# خوانده‌شده کردن تمام اعلان‌های یک کاربر
+
+def mark_all_notifications_read(user_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE notifications
+                SET read_at = CURRENT_TIMESTAMP
+                WHERE recipient_id = %s
+                  AND read_at IS NULL
+                """,
+                (user_id,)
+            )
+
+            affected_rows = cursor.rowcount
+
+        connection.commit()
+
+        return affected_rows
+
+    except Exception:
+
+        connection.rollback()
+        raise
+
+    finally:
+
+        connection.close()
+
+
+# خوانده‌شده کردن اعلان مربوط به یک پیام مشخص
+
+def mark_notifications_read_by_message(message_id, user_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE notifications
+                SET read_at = CURRENT_TIMESTAMP
+                WHERE message_id = %s
+                  AND recipient_id = %s
+                  AND read_at IS NULL
+                """,
+                (message_id, user_id)
+            )
+
+            affected_rows = cursor.rowcount
+
+        connection.commit()
+
+        return affected_rows
+
+    except Exception:
+
+        connection.rollback()
+        raise
+
+    finally:
+
+        connection.close()
