@@ -9,6 +9,7 @@ venv_old/
 # Environment variables and secrets
 .env
 .env.*
+!.env.example
 
 # IDE
 .vscode/
