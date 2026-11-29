@@ -40,6 +40,10 @@ from database import (
     mark_message_delivered,
     mark_message_read,
     get_message_sender_info,
+    edit_message,
+    delete_message,
+    get_conversation_members,
+    search_conversation_messages,
     get_message_receipts
 )
 
@@ -339,78 +343,67 @@ async def logout(request: Request):
 # 13. نگهداری اتصال کاربران آنلاین
 # ==========================================
 
+# ساختار:
+#
+# connected_clients = {
+#
+#     "testuser01": {
+#         connection_id_1: websocket_1,
+#         connection_id_2: websocket_2
+#     }
+#
+# }
+
 connected_clients = {}
 
 
+
 # ==========================================
-# 14. نگهداری تأییدهای در انتظار
+# 15. ارسال اطلاعات به تمام اتصال‌های یک کاربر
 # ==========================================
 
-# ساختار:
-#
-# message_id: (sender_username, recipient_username)
-#
-# این اطلاعات فعلاً در حافظه سرور نگهداری می‌شوند.
 
-pending_deliveries = {}
+async def send_to_user(username, data, exclude_websocket=None):
 
+    # دریافت تمام اتصال‌های کاربر
 
-
-# ارسال فهرست تمام کاربران همراه وضعیت آنلاین و آخرین بازدید
-async def send_online_users():
-
-    # دریافت کاربران ثبت‌نام‌شده از دیتابیس
-    all_users = await asyncio.to_thread(
-        get_all_users
+    connections = list(
+        connected_clients.get(
+            username,
+            {}
+        ).values()
     )
 
-    # دریافت نام کاربران متصل
-    online_usernames = set(
-        connected_clients.keys()
+    if not connections:
+
+        return 0
+
+    # تبدیل اطلاعات به JSON
+
+    message = json.dumps(
+        data,
+        ensure_ascii=False
     )
 
-    # آماده‌سازی اطلاعات کاربران
-    users_data = []
+    # شمارش ارسال‌های موفق
 
-    for user in all_users:
+    successful_sends = 0
 
-        # دریافت زمان آخرین بازدید
-        last_seen = user["last_seen"]
+    # ارسال پیام به تمام اتصال‌های کاربر
 
-        # تبدیل تاریخ به رشته قابل ارسال در JSON
-        if last_seen is not None:
+    for websocket in connections:
 
-            last_seen = last_seen.isoformat()
+        # رد کردن اتصال مستثناشده (تب مبدأ)
 
-        users_data.append({
-            "id": user["id"],
-            "username": user["username"],
-            "full_name": user["full_name"],
-            "is_online": (
-                user["username"] in online_usernames
-            ),
-            "last_seen": last_seen
-        })
+        if websocket is exclude_websocket:
 
-    # آماده‌سازی پیام ارسالی
-    data = {
-        "type": "online_users",
-        "users": users_data
-    }
-
-    # ارسال فهرست برای کاربران متصل
-    for client in list(
-        connected_clients.values()
-    ):
+            continue
 
         try:
 
-            await client.send_text(
-                json.dumps(
-                    data,
-                    ensure_ascii=False
-                )
-            )
+            await websocket.send_text(message)
+
+            successful_sends += 1
 
         except (
             WebSocketDisconnect,
@@ -419,10 +412,79 @@ async def send_online_users():
 
             continue
 
+    return successful_sends
+
 
 
 # ==========================================
-# 16. ارسال تاریخچه پیام‌ها
+# 16. ارسال فهرست کاربران آنلاین و آخرین بازدید
+# ==========================================
+
+async def send_online_users():
+
+    # دریافت کاربران ثبت‌نام‌شده از دیتابیس
+
+    all_users = await asyncio.to_thread(
+        get_all_users
+    )
+
+    # دریافت نام کاربران متصل
+
+    online_usernames = set(
+        connected_clients.keys()
+    )
+
+    # آماده‌سازی اطلاعات کاربران
+
+    users_data = []
+
+    for user in all_users:
+
+        # دریافت زمان آخرین بازدید
+
+        last_seen = user["last_seen"]
+
+        # تبدیل تاریخ به رشته قابل ارسال در JSON
+
+        if last_seen is not None:
+
+            last_seen = last_seen.isoformat()
+
+        users_data.append({
+
+            "id": user["id"],
+
+            "username": user["username"],
+
+            "full_name": user["full_name"],
+
+            "is_online": (
+                user["username"] in online_usernames
+            ),
+
+            "last_seen": last_seen
+
+        })
+
+    # آماده‌سازی پیام ارسالی
+
+    data = {
+        "type": "online_users",
+        "users": users_data
+    }
+
+    # ارسال اطلاعات به تمام کاربران و تمام اتصال‌های آن‌ها
+
+    for username in list(connected_clients.keys()):
+
+        await send_to_user(
+            username,
+            data
+        )
+
+
+# ==========================================
+# 17. ارسال تاریخچه پیام‌ها
 # ==========================================
 
 async def send_message_history(
@@ -486,7 +548,7 @@ async def send_message_history(
             len(history)
         )
 
-         # استخراج شناسه پیام‌های ارسالی کاربر فعلی
+        # استخراج شناسه پیام‌های ارسالی کاربر فعلی
 
         sent_message_ids = [
 
@@ -498,8 +560,6 @@ async def send_message_history(
 
         ]
 
-
-        
         # دریافت رسیدهای پیام‌های ارسالی از دیتابیس
 
         receipts = await asyncio.to_thread(
@@ -507,8 +567,6 @@ async def send_message_history(
             sent_message_ids,
             conversation["other_user_id"]
         )
-
-
 
         messages_data = []
 
@@ -553,6 +611,12 @@ async def send_message_history(
                     "expires_at"
                 ].isoformat(),
 
+                "edited_at": (
+                    message["edited_at"].isoformat()
+                    if message["edited_at"]
+                    else None
+                ),
+
                 "delivery_status": delivery_status
 
             })
@@ -593,8 +657,9 @@ async def send_message_history(
 
 
 # ==========================================
-# 17. مدیریت تأیید تحویل پیام
+# 18. مدیریت تأیید تحویل پیام
 # ==========================================
+
 
 async def handle_delivery_confirmation(
     username,
@@ -603,7 +668,7 @@ async def handle_delivery_confirmation(
 
     message_id = data.get("message_id")
 
-    # بررسی شناسه پیام
+    # بررسی معتبر بودن شناسه پیام
 
     if (
         not isinstance(message_id, int)
@@ -612,43 +677,82 @@ async def handle_delivery_confirmation(
 
         return None
 
-    # پیدا کردن تأیید در انتظار
-
-    delivery = pending_deliveries.get(
-        message_id
-    )
-
-    if delivery is None:
-
-        return None
-
-    sender_username, recipient_username = delivery
-
-    # فقط گیرنده اصلی اجازه تأیید دارد
-
-    if username != recipient_username:
-
-        print(
-            f"تأیید غیرمجاز برای پیام {message_id} "
-            f"از طرف {username}"
-        )
-
-        return None
-
-
-    # دریافت شناسه گیرنده از دیتابیس
-
-    recipient_id = get_user_id(username)
-
-    if recipient_id is None:
-
-        return None
-
-    # ثبت زمان تحویل پیام در دیتابیس
-
     try:
 
-        mark_message_delivered(
+        # دریافت اطلاعات پیام از دیتابیس
+
+        message_info = await asyncio.to_thread(
+            get_message_sender_info,
+            message_id
+        )
+
+        if message_info is None:
+
+            return None
+
+        # دریافت شناسه فرستنده و گفت‌وگوی پیام
+
+        sender_id = message_info["sender_id"]
+
+        sender_username = message_info["username"]
+
+        conversation_id = message_info["conversation_id"]
+
+        expires_at = message_info["expires_at"]
+
+        # دریافت شناسه کاربری تأییدکننده
+
+        recipient_id = await asyncio.to_thread(
+            get_user_id,
+            username
+        )
+
+        if recipient_id is None:
+
+            return None
+
+        # فرستنده نمی‌تواند رسید تحویل پیام خودش را ثبت کند
+
+        if recipient_id == sender_id:
+
+            print(
+                f"تأیید تحویل غیرمجاز برای پیام "
+                f"{message_id} از طرف فرستنده"
+            )
+
+            return None
+
+        # بررسی عضویت تأییدکننده در گفت‌وگوی پیام
+
+        is_member = await asyncio.to_thread(
+            is_conversation_member,
+            recipient_id,
+            conversation_id
+        )
+
+        if not is_member:
+
+            print(
+                f"تأیید تحویل غیرمجاز برای پیام "
+                f"{message_id} از طرف {username}"
+            )
+
+            return None
+
+        # بررسی منقضی نشدن پیام
+
+        if expires_at <= datetime.now():
+
+            print(
+                f"پیام {message_id} منقضی شده است."
+            )
+
+            return None
+
+        # ثبت رسید تحویل در دیتابیس
+
+        await asyncio.to_thread(
+            mark_message_delivered,
             message_id,
             recipient_id
         )
@@ -657,6 +761,35 @@ async def handle_delivery_confirmation(
             f"رسید تحویل پیام {message_id} "
             f"برای {username} در دیتابیس ثبت شد."
         )
+
+        delivery_data = {
+
+            "type": "message_delivered",
+
+            "message_id": message_id,
+
+            "delivered_by": username
+
+        }
+
+        # ارسال رسید به تمام اتصال‌های فرستنده
+
+        successful_sends = await send_to_user(
+            sender_username,
+            delivery_data
+        )
+
+        if successful_sends > 0:
+
+            print(
+                f"رسید تحویل پیام {message_id} "
+                f"به {successful_sends} اتصال از "
+                f"{sender_username} ارسال شد."
+            )
+
+            return True
+
+        return None
 
     except Exception as error:
 
@@ -668,67 +801,10 @@ async def handle_delivery_confirmation(
         return None
 
 
-    # پیدا کردن اتصال فرستنده
 
-    sender_socket = connected_clients.get(
-        sender_username
-    )
-
-    if sender_socket is None:
-
-        pending_deliveries.pop(
-            message_id,
-            None
-        )
-
-        return None
-
-    delivery_data = {
-
-        "type": "message_delivered",
-
-        "message_id": message_id,
-
-        "delivered_by": username
-
-    }
-
-    try:
-
-        await sender_socket.send_text(
-            json.dumps(
-                delivery_data,
-                ensure_ascii=False
-            )
-        )
-
-        # حذف تأیید پس از ارسال موفق
-
-        pending_deliveries.pop(
-            message_id,
-            None
-        )
-
-        print(
-            f"پیام {message_id} به "
-            f"{sender_username} تحویل داده شد."
-        )
-
-        return True
-
-    except (
-        WebSocketDisconnect,
-        RuntimeError
-    ):
-
-        pending_deliveries.pop(
-            message_id,
-            None
-        )
-
-        return None
-
-
+# ==========================================
+# 19. مدیریت تأیید خوانده‌شدن پیام
+# ==========================================
 
 async def handle_read_confirmation(
     username,
@@ -742,6 +818,7 @@ async def handle_read_confirmation(
         not isinstance(message_id, int)
         or isinstance(message_id, bool)
     ):
+
         return None
 
     try:
@@ -755,6 +832,7 @@ async def handle_read_confirmation(
         )
 
         if not is_read:
+
             return None
 
         # دریافت اطلاعات واقعی فرستنده
@@ -765,44 +843,34 @@ async def handle_read_confirmation(
         )
 
         if sender_info is None:
+
             return None
 
         sender_username = sender_info["username"]
 
-        # پیدا کردن اتصال فرستنده
+        read_data = {
 
-        sender_socket = connected_clients.get(
-            sender_username
+            "type": "message_read",
+
+            "message_id": message_id,
+
+            "read_by": username
+
+        }
+
+        # ارسال رسید خواندن به تمام اتصال‌های فرستنده
+
+        successful_sends = await send_to_user(
+            sender_username,
+            read_data
         )
 
-        # اطلاع‌رسانی به فرستنده
+        if successful_sends == 0:
 
-        if sender_socket is not None:
-
-            read_data = {
-                "type": "message_read",
-                "message_id": message_id,
-                "read_by": username
-            }
-
-            try:
-
-                await sender_socket.send_text(
-                    json.dumps(
-                        read_data,
-                        ensure_ascii=False
-                    )
-                )
-
-            except (
-                WebSocketDisconnect,
-                RuntimeError
-            ):
-
-                print(
-                    f"ارسال رسید خواندن پیام "
-                    f"{message_id} ناموفق بود."
-                )
+            print(
+                f"فرستنده {sender_username} "
+                f"در حال حاضر اتصال فعالی ندارد."
+            )
 
         print(
             f"پیام {message_id} توسط "
@@ -820,12 +888,401 @@ async def handle_read_confirmation(
 
         return None
 
+# ==========================================
+# 20. مدیریت ویرایش پیام
+# ==========================================
+
+async def handle_message_edit(
+    username,
+    user_id,
+    data
+):
+
+    message_id = data.get("message_id")
+    new_content = data.get("content")
+
+    # بررسی شناسه پیام
+
+    if (
+        not isinstance(message_id, int)
+        or isinstance(message_id, bool)
+        or message_id <= 0
+    ):
+
+        return None
+
+    # بررسی محتوای جدید
+
+    if not isinstance(new_content, str):
+
+        return None
+
+    new_content = new_content.strip()
+
+    if not new_content:
+
+        return None
+
+    try:
+
+        # دریافت اطلاعات واقعی پیام
+
+        message_info = await asyncio.to_thread(
+            get_message_sender_info,
+            message_id
+        )
+
+        if message_info is None:
+
+            return None
+
+        conversation_id = message_info[
+            "conversation_id"
+        ]
+
+        # بررسی مالکیت پیام
+
+        if message_info["sender_id"] != user_id:
+
+            return None
+
+        # بررسی عضویت کاربر در گفت‌وگو
+
+        is_member = await asyncio.to_thread(
+            is_conversation_member,
+            user_id,
+            conversation_id
+        )
+
+        if not is_member:
+
+            return None
+
+        # ویرایش پیام در دیتابیس
+
+        updated = await asyncio.to_thread(
+            edit_message,
+            message_id,
+            user_id,
+            conversation_id,
+            new_content
+        )
+
+        if not updated:
+
+            return None
+
+        # دریافت اعضای گفت‌وگو
+
+        members = await asyncio.to_thread(
+            get_conversation_members,
+            conversation_id
+        )
+
+        # ساخت رویداد ویرایش پیام
+
+        edit_data = {
+
+            "type": "message_edited",
+
+            "message_id": message_id,
+
+            "conversation_id": conversation_id,
+
+            "sender_id": user_id,
+
+            "content": new_content,
+
+            "edited_at": datetime.now().isoformat()
+
+        }
+
+        # انتشار تغییر برای تمام اعضای گفت‌وگو
+
+        for member in members:
+
+            await send_to_user(
+                member["username"],
+                edit_data
+            )
+
+        print(
+            f"پیام {message_id} توسط "
+            f"{username} ویرایش شد."
+        )
+
+        return True
+
+    except Exception as error:
+
+        print(
+            f"خطا در ویرایش پیام {message_id}: "
+            f"{error}"
+        )
+
+        return None
 
 
 
 
 # ==========================================
-# 18. اتصال WebSocket و احراز هویت
+# 21. مدیریت حذف پیام
+# ==========================================
+
+async def handle_message_delete(
+    username,
+    user_id,
+    data
+):
+
+    message_id = data.get("message_id")
+
+    # بررسی شناسه پیام
+
+    if (
+        not isinstance(message_id, int)
+        or isinstance(message_id, bool)
+        or message_id <= 0
+    ):
+
+        return None
+
+    try:
+
+        # دریافت اطلاعات واقعی پیام
+
+        message_info = await asyncio.to_thread(
+            get_message_sender_info,
+            message_id
+        )
+
+        if message_info is None:
+
+            return None
+
+        conversation_id = message_info[
+            "conversation_id"
+        ]
+
+        # بررسی مالکیت پیام
+
+        if message_info["sender_id"] != user_id:
+
+            return None
+
+        # بررسی عضویت کاربر در گفت‌وگو
+
+        is_member = await asyncio.to_thread(
+            is_conversation_member,
+            user_id,
+            conversation_id
+        )
+
+        if not is_member:
+
+            return None
+
+        # حذف نرم پیام در دیتابیس
+
+        deleted = await asyncio.to_thread(
+            delete_message,
+            message_id,
+            user_id,
+            conversation_id
+        )
+
+        if not deleted:
+
+            return None
+
+        # دریافت اعضای گفت‌وگو
+
+        members = await asyncio.to_thread(
+            get_conversation_members,
+            conversation_id
+        )
+
+        # ساخت رویداد حذف پیام
+
+        delete_data = {
+
+            "type": "message_deleted",
+
+            "message_id": message_id,
+
+            "conversation_id": conversation_id,
+
+            "sender_id": user_id,
+
+            "deleted_at": datetime.now().isoformat()
+
+        }
+
+        # انتشار حذف برای تمام اعضای گفت‌وگو
+
+        for member in members:
+
+            await send_to_user(
+                member["username"],
+                delete_data
+            )
+
+        print(
+            f"پیام {message_id} توسط "
+            f"{username} حذف شد."
+        )
+
+        return True
+
+    except Exception as error:
+
+        print(
+            f"خطا در حذف پیام {message_id}: "
+            f"{error}"
+        )
+
+        return None
+
+
+
+
+# ==========================================
+# 22. مدیریت جست‌وجو در پیام‌ها
+# ==========================================
+
+async def handle_message_search(
+    username,
+    user_id,
+    data
+):
+
+    # دریافت شناسه گفت‌وگو
+
+    conversation_id = data.get("conversation_id")
+
+    # دریافت عبارت جست‌وجو
+
+    keyword = data.get("keyword")
+
+    # بررسی معتبر بودن شناسه گفت‌وگو
+
+    if (
+        not isinstance(conversation_id, int)
+        or isinstance(conversation_id, bool)
+        or conversation_id <= 0
+    ):
+
+        return None
+
+    # بررسی معتبر بودن عبارت جست‌وجو
+
+    if not isinstance(keyword, str):
+
+        return None
+
+    keyword = keyword.strip()
+
+    if not keyword or len(keyword) > 200:
+
+        return None
+
+    try:
+
+        # بررسی عضویت کاربر در گفت‌وگو
+
+        is_member = await asyncio.to_thread(
+            is_conversation_member,
+            user_id,
+            conversation_id
+        )
+
+        if not is_member:
+
+            return None
+
+        # جست‌وجو در پایگاه داده
+
+        results = await asyncio.to_thread(
+            search_conversation_messages,
+            user_id,
+            conversation_id,
+            keyword
+        )
+
+        # آماده‌سازی نتایج برای ارسال از طریق WebSocket
+
+        search_results = []
+
+        for message in results:
+
+            search_results.append({
+
+                "id": message["id"],
+
+                "sender_id": message["sender_id"],
+
+                "conversation_id": message["conversation_id"],
+
+                "content": message["content"],
+
+                "created_at": (
+                    message["created_at"].isoformat()
+                    if message["created_at"]
+                    else None
+                ),
+
+                "edited_at": (
+                    message["edited_at"].isoformat()
+                    if message["edited_at"]
+                    else None
+                ),
+
+                "username": message["username"],
+
+                "full_name": message["full_name"]
+
+            })
+
+        # ساخت پاسخ جست‌وجو
+
+        response = {
+
+            "type": "search_results",
+
+            "conversation_id": conversation_id,
+
+            "keyword": keyword,
+
+            "results": search_results
+
+        }
+
+        # ارسال نتایج فقط به کاربر درخواست‌دهنده
+
+        await send_to_user(
+            username,
+            response
+        )
+
+        print(
+            f"جست‌وجوی عبارت «{keyword}» "
+            f"توسط {username} انجام شد. "
+            f"تعداد نتایج: {len(search_results)}"
+        )
+
+        return True
+
+    except Exception as error:
+
+        print(
+            f"خطا در جست‌وجوی پیام‌ها: {error}"
+        )
+
+        return None
+
+
+# ==========================================
+# 20. اتصال WebSocket و احراز هویت
 # ==========================================
 
 @app.websocket("/ws")
@@ -874,12 +1331,22 @@ async def websocket_endpoint(websocket: WebSocket):
 
     await websocket.accept()
 
-    # ثبت اتصال کاربر
+    # ایجاد دیکشنری اتصال‌های کاربر در صورت نیاز
 
-    connected_clients[username] = websocket
+    if username not in connected_clients:
+
+        connected_clients[username] = {}
+
+    # ثبت اتصال جدید با شناسه مخصوص خودش
+
+    connection_id = id(websocket)
+
+    connected_clients[username][connection_id] = websocket
 
     print(
-        f"{username} متصل شد"
+        f"{username} متصل شد. "
+        f"تعداد اتصال‌ها: "
+        f"{len(connected_clients[username])}"
     )
 
     try:
@@ -938,7 +1405,6 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 continue
 
-
             # ==================================
             # دریافت تأیید خوانده‌شدن پیام
             # ==================================
@@ -953,6 +1419,169 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 continue
 
+
+            # ==================================
+            # دریافت درخواست ویرایش پیام
+            # ==================================
+
+            if data.get("type") == "message_edit":
+
+                await handle_message_edit(
+                    username,
+                    user_id,
+                    data
+                )
+
+                continue
+
+
+
+            
+            # ==================================
+            # دریافت درخواست حذف پیام
+            # ==================================
+
+            if data.get("type") == "message_delete":
+
+                await handle_message_delete(
+                    username,
+                    user_id,
+                    data
+                )
+
+                continue
+
+        
+
+            # ==================================
+            # دریافت درخواست جست‌وجوی پیام
+            # ==================================
+
+            if data.get("type") == "message_search":
+
+                await handle_message_search(
+                    username,
+                    user_id,
+                    data
+                )
+
+                continue
+
+
+            # ==================================
+            # دریافت وضعیت تایپ کاربر
+            # ==================================
+
+            if data.get("type") == "typing":
+
+                # دریافت نام کاربری گیرنده
+
+                target_username = data.get(
+                    "target"
+                )
+
+                # دریافت وضعیت تایپ
+
+                is_typing = data.get(
+                    "is_typing"
+                )
+
+                # بررسی معتبر بودن اطلاعات
+
+                if (
+                    not isinstance(target_username, str)
+                    or not isinstance(is_typing, bool)
+                ):
+
+                    continue
+
+                target_username = target_username.strip()
+
+                # جلوگیری از ارسال وضعیت تایپ به خود
+
+                if (
+                    not target_username
+                    or target_username == username
+                ):
+
+                    continue
+
+                # دریافت شناسه گیرنده
+
+                target_id = await asyncio.to_thread(
+                    get_user_id,
+                    target_username
+                )
+
+                if target_id is None:
+
+                    continue
+
+                # بررسی وجود گفت‌وگوی خصوصی
+
+                conversation_id = await asyncio.to_thread(
+                    get_private_conversation,
+                    user_id,
+                    target_id
+                )
+
+                if conversation_id is None:
+
+                    continue
+
+                # بررسی عضویت فرستنده
+
+                sender_member = await asyncio.to_thread(
+                    is_conversation_member,
+                    user_id,
+                    conversation_id
+                )
+
+                # بررسی عضویت گیرنده
+
+                target_member = await asyncio.to_thread(
+                    is_conversation_member,
+                    target_id,
+                    conversation_id
+                )
+
+                if (
+                    not sender_member
+                    or not target_member
+                ):
+
+                    continue
+
+                # آماده‌سازی اطلاعات وضعیت تایپ
+
+                typing_data = {
+
+                    "type": "typing",
+
+                    "username": username,
+
+                    "is_typing": is_typing
+
+                }
+
+                # ارسال وضعیت تایپ به تمام اتصال‌های گیرنده
+
+                successful_typing_sends = await send_to_user(
+                    target_username,
+                    typing_data
+                )
+
+                # ثبت گزارش ارسال وضعیت تایپ
+
+                print(
+                    f"وضعیت تایپ از {username} به {target_username} "
+                    f"ارسال شد. "
+                    f"وضعیت: {is_typing} | "
+                    f"تعداد اتصال‌های دریافت‌کننده: "
+                    f"{successful_typing_sends}"
+                )
+
+                continue
 
             # ==================================
             # دریافت پیام معمولی
@@ -1090,12 +1719,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 f"در دیتابیس ذخیره شد."
             )
 
-            # پیدا کردن اتصال گیرنده
-
-            target = connected_clients.get(
-                target_username
-            )
-
             # آماده‌سازی اطلاعات پیام
 
             message_data = {
@@ -1118,88 +1741,49 @@ async def websocket_endpoint(websocket: WebSocket):
 
             }
 
-            message_json = json.dumps(
-                message_data,
-                ensure_ascii=False
-            )
-
-
-
             # آماده‌سازی پیام برای نمایش در صفحه فرستنده
 
             sender_message_data = message_data.copy()
 
             sender_message_data["type"] = "message_sent"
 
+            # ارسال پیام به تمام اتصال‌های فرستنده به جز تب مبدأ
 
-            # تبدیل پیام به JSON
-
-            sender_message_json = json.dumps(
+            successful_sender_sends = await send_to_user(
+                username,
                 sender_message_data,
-                ensure_ascii=False
+                exclude_websocket=websocket
             )
 
-
-            # ارسال پیام به فرستنده
+            # ارسال پیام به تب مبدأ
 
             await websocket.send_text(
-                sender_message_json
+                json.dumps(
+                    sender_message_data,
+                    ensure_ascii=False
+                )
             )
+
             
 
-            # ارسال پیام به گیرنده
+            # ارسال پیام به تمام اتصال‌های گیرنده
 
-            if target:
+            successful_sends = await send_to_user(
+                target_username,
+                message_data
+            )
 
-                try:
+            if successful_sends > 0:
 
-                    # ثبت تأیید در انتظار
-
-                    pending_deliveries[message_id] = (
-                        username,
-                        target_username
-                    )
-
-                    await target.send_text(
-                        message_json
-                    )
-
-                    print(
-                        f"{username} به "
-                        f"{target_username} پیام داد"
-                    )
-
-                except (
-                    WebSocketDisconnect,
-                    RuntimeError
-                ):
-
-                    # حذف تأیید ناموفق
-
-                    pending_deliveries.pop(
-                        message_id,
-                        None
-                    )
-
-                    # حذف اتصال خراب گیرنده
-
-                    if connected_clients.get(
-                        target_username
-                    ) is target:
-
-                        connected_clients.pop(
-                            target_username,
-                            None
-                        )
-
-                    await websocket.send_text(
-                        "پیام ذخیره شد؛ "
-                        "ارتباط با گیرنده برقرار نیست."
-                    )
-
-                    await send_online_users()
+                print(
+                    f"{username} به {target_username} پیام داد. "
+                    f"تعداد اتصال‌های دریافت‌کننده: "
+                    f"{successful_sends}"
+                )
 
             else:
+
+                
 
                 await websocket.send_text(
                     "پیام ذخیره شد؛ "
@@ -1212,61 +1796,73 @@ async def websocket_endpoint(websocket: WebSocket):
             f"{username} قطع شد"
         )
 
-    
     finally:
 
-        # حذف اتصال فقط در صورتی که متعلق به همین WebSocket باشد
+        # پیدا کردن اتصال‌های فعلی کاربر
 
-        if connected_clients.get(username) is websocket:
+        user_connections = connected_clients.get(
+            username
+        )
 
-            connected_clients.pop(
-                username,
+        if user_connections is not None:
+
+            # حذف فقط همین اتصال
+
+            user_connections.pop(
+                connection_id,
                 None
             )
 
-            # ثبت زمان آخرین بازدید کاربر در دیتابیس
+            # بررسی باقی ماندن اتصال‌های دیگر
 
-            try:
+            if not user_connections:
 
-                await asyncio.to_thread(
-                    update_last_seen,
-                    username
+                # حذف کاربر از فهرست آنلاین
+
+                connected_clients.pop(
+                    username,
+                    None
                 )
 
                 print(
-                    f"آخرین بازدید {username} ثبت شد."
+                    f"آخرین اتصال {username} قطع شد."
                 )
 
-            except Exception as error:
+                # ثبت زمان آخرین بازدید فقط پس از قطع آخرین اتصال
 
-                print(
-                    f"خطا در ثبت آخرین بازدید {username}:",
-                    error
-                )
+                try:
 
-            # حذف تأییدهای مربوط به این اتصال
-
-            for message_id, delivery in list(
-                pending_deliveries.items()
-            ):
-
-                sender_username, recipient_username = delivery
-
-                if (
-                    sender_username == username
-                    or recipient_username == username
-                ):
-
-                    pending_deliveries.pop(
-                        message_id,
-                        None
+                    await asyncio.to_thread(
+                        update_last_seen,
+                        username
                     )
 
-            print(
-                f"اتصال {username} از فهرست آنلاین حذف شد."
-            )
+                    print(
+                        f"آخرین بازدید {username} ثبت شد."
+                    )
 
-            # به‌روزرسانی وضعیت کاربران
+                except Exception as error:
 
-            await send_online_users()
+                    print(
+                        f"خطا در ثبت آخرین بازدید {username}:",
+                        error
+                    )
 
+                # تأییدهای در انتظار را حذف نمی‌کنیم.
+                # ممکن است گیرنده یا فرستنده دوباره متصل شود.
+
+                print(
+                    f"{username} از فهرست کاربران آنلاین حذف شد."
+                )
+
+                # به‌روزرسانی وضعیت کاربران
+
+                await send_online_users()
+
+            else:
+
+                print(
+                    f"یک اتصال از {username} قطع شد. "
+                    f"تعداد اتصال‌های باقی‌مانده: "
+                    f"{len(user_connections)}"
+                )

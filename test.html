@@ -278,6 +278,30 @@
 
         </div>
 
+        <!-- بخش جست‌وجوی پیام‌ها -->
+
+        <div class="section">
+
+            <h3>جست‌وجو در پیام‌ها</h3>
+
+            <div class="send-area">
+
+                <input
+                    type="text"
+                    id="search-keyword"
+                    placeholder="عبارت موردنظر را وارد کنید"
+                >
+
+                <button onclick="searchMessages()">
+                    جست‌وجو
+                </button>
+
+            </div>
+
+            <div id="search-results"></div>
+
+        </div>
+
         <!-- نمایش پیام‌ها -->
 
         <div class="section">
@@ -285,6 +309,10 @@
             <h3>پیام‌ها</h3>
 
             <div id="messages"></div>
+
+            <!-- نمایش وضعیت تایپ کاربر مقابل -->
+
+            <div id="typing-indicator"></div>
 
         </div>
 
@@ -311,6 +339,11 @@
         let currentUser = null;
 
 
+        // شناسه گفت‌وگوی فعال
+
+        let currentConversationId = null;
+
+
         // شناسه پیام‌های دریافت‌شده
 
         let receivedMessages = new Set();
@@ -319,6 +352,31 @@
         // شناسه پیام‌هایی که تأیید خواندن آن‌ها ارسال شده است
 
         let readSentMessages = new Set();
+
+
+        // تایمر تشخیص توقف تایپ
+
+        let typingTimeout = null;
+
+
+        // نام گیرنده‌ای که وضعیت تایپ برای او ارسال شده است
+
+        let typingTarget = "";
+
+
+        // وضعیت فعلی تایپ
+
+        let isTyping = false;
+
+
+        // نام کاربری فردی که وضعیت تایپ او نمایش داده می‌شود
+
+        let typingUsername = "";
+
+
+        // تایمر پاک کردن وضعیت تایپ دریافتی
+
+        let typingDisplayTimeout = null;
 
 
         // نمایش وضعیت اتصال
@@ -396,6 +454,8 @@
 
             const content = document.createElement("div");
 
+            content.className = "message-content";
+
             content.textContent = message.content || "";
 
 
@@ -468,6 +528,50 @@
 
             div.appendChild(time);
 
+            
+
+
+            // ایجاد دکمه ویرایش برای پیام‌های خود کاربر
+
+            if (isOutgoing && message.id) {
+
+                const editButton = document.createElement("button");
+
+                editButton.textContent = "ویرایش";
+
+                editButton.type = "button";
+
+                editButton.onclick = function() {
+
+                    editMessage(
+                        message.id,
+                        message.content || ""
+                    );
+
+                };
+
+                div.appendChild(editButton);
+
+
+                // ایجاد دکمه حذف پیام
+
+                const deleteButton = document.createElement("button");
+
+                deleteButton.textContent = "حذف";
+
+                deleteButton.type = "button";
+
+                deleteButton.onclick = function() {
+
+                    deleteMessage(message.id);
+
+                };
+
+                div.appendChild(deleteButton);
+
+            }
+
+
             messagesBox.appendChild(div);
 
             messagesBox.scrollTop =
@@ -477,6 +581,7 @@
 
 
         // به‌روزرسانی وضعیت تیک یک پیام
+
         function updateMessageStatus(messageId, statusValue) {
 
             // پیدا کردن پیام بر اساس شناسه
@@ -533,6 +638,84 @@
             }
 
         }
+
+
+        // به‌روزرسانی متن پیام ویرایش‌شده
+
+        function updateEditedMessage(messageId, newContent) {
+
+            // پیدا کردن پیام بر اساس شناسه
+
+            const messageElement = document.querySelector(
+                `.message[data-message-id="${messageId}"]`
+            );
+
+
+            // اگر پیام در صفحه وجود ندارد
+
+            if (!messageElement) {
+
+                return;
+
+            }
+
+
+            // پیدا کردن عنصر متن پیام
+
+            const contentElement =
+                messageElement.querySelector(
+                    ".message-content"
+                );
+
+
+            // اگر عنصر متن پیدا نشد
+
+            if (!contentElement) {
+
+                return;
+
+            }
+
+
+            // جایگزینی متن پیام
+
+            contentElement.textContent = newContent;
+
+
+            // مشخص کردن ویرایش‌شدن پیام
+
+            messageElement.dataset.edited = "true";
+
+        }
+
+
+
+        // حذف پیام از صفحه گفتگو
+
+        function updateDeletedMessage(messageId) {
+
+            // پیدا کردن پیام بر اساس شناسه
+
+            const messageElement = document.querySelector(
+                `.message[data-message-id="${messageId}"]`
+            );
+
+
+            // اگر پیام در صفحه وجود ندارد
+
+            if (!messageElement) {
+
+                return;
+
+            }
+
+
+            // حذف عنصر پیام از صفحه
+
+            messageElement.remove();
+
+        }
+
 
 
         // علامت‌گذاری پیام‌های دریافت‌شده به‌عنوان خوانده‌شده
@@ -609,6 +792,282 @@
             div.textContent = title;
 
             messagesBox.appendChild(div);
+
+        }
+
+
+        // پاک کردن تایمر نمایش وضعیت تایپ
+
+        function clearTypingDisplayTimeout() {
+
+            if (typingDisplayTimeout !== null) {
+
+                clearTimeout(typingDisplayTimeout);
+
+                typingDisplayTimeout = null;
+
+            }
+
+        }
+
+
+        // پاک کردن وضعیت تایپ کاربر مقابل
+
+        function clearTypingIndicator(username = null) {
+
+            // اگر نام کاربر مشخص شده، فقط وضعیت همان کاربر پاک شود
+
+            if (
+                username &&
+                typingUsername !== username
+            ) {
+
+                return;
+
+            }
+
+
+            clearTypingDisplayTimeout();
+
+            typingUsername = "";
+
+            document.getElementById(
+                "typing-indicator"
+            ).textContent = "";
+
+        }
+
+
+        // نمایش وضعیت تایپ کاربر مقابل
+
+        function showTypingIndicator(username) {
+
+            // ذخیره نام کاربر تایپ‌کننده
+
+            typingUsername = username;
+
+
+            // نمایش متن وضعیت تایپ
+
+            document.getElementById(
+                "typing-indicator"
+            ).textContent =
+                username + " در حال نوشتن پیام است...";
+
+
+            // تمدید زمان پاک شدن خودکار وضعیت
+
+            clearTypingDisplayTimeout();
+
+            typingDisplayTimeout = setTimeout(function() {
+
+                clearTypingIndicator(username);
+
+            }, 3000);
+
+        }
+
+
+        // ارسال وضعیت تایپ به گیرنده
+
+        function sendTypingStatus(status, targetOverride = null) {
+
+            // دریافت نام گیرنده
+
+            const target = targetOverride ||
+                document.getElementById("target").value.trim();
+
+
+            // بررسی اتصال WebSocket
+
+            if (
+                !socket ||
+                socket.readyState !== WebSocket.OPEN
+            ) {
+
+                return false;
+
+            }
+
+
+            // بررسی معتبر بودن نام گیرنده
+
+            if (
+                !target ||
+                (
+                    currentUser &&
+                    target === currentUser.username
+                )
+            ) {
+
+                return false;
+
+            }
+
+
+            try {
+
+                // ارسال وضعیت تایپ به سرور
+
+                socket.send(JSON.stringify({
+
+                    type: "typing",
+
+                    target: target,
+
+                    is_typing: status
+
+                }));
+
+
+                // ذخیره وضعیت تایپ
+
+                if (status) {
+
+                    typingTarget = target;
+
+                    isTyping = true;
+
+                } else {
+
+                    if (typingTarget === target) {
+
+                        typingTarget = "";
+
+                    }
+
+                    isTyping = false;
+
+                }
+
+                return true;
+
+            } catch (error) {
+
+                console.error(
+                    "خطا در ارسال وضعیت تایپ:",
+                    error
+                );
+
+                return false;
+
+            }
+
+        }
+
+
+        // توقف وضعیت تایپ کاربر فعلی
+
+        function stopTyping() {
+
+            // پاک کردن تایمر تایپ
+
+            if (typingTimeout !== null) {
+
+                clearTimeout(typingTimeout);
+
+                typingTimeout = null;
+
+            }
+
+
+            // ارسال وضعیت توقف تایپ به گیرنده قبلی
+
+            if (isTyping && typingTarget) {
+
+                sendTypingStatus(false, typingTarget);
+
+            }
+
+
+            // پاک کردن وضعیت محلی
+
+            isTyping = false;
+
+            typingTarget = "";
+
+        }
+
+
+        // مدیریت شروع تایپ کاربر فعلی
+
+        function handleTypingInput() {
+
+            const target =
+                document.getElementById("target").value.trim();
+
+
+            // اگر گیرنده وارد نشده باشد، وضعیت تایپ ارسال نشود
+
+            if (!target) {
+
+                stopTyping();
+
+                return;
+
+            }
+
+
+            // جلوگیری از ارسال وضعیت تایپ به خود کاربر
+
+            if (
+                currentUser &&
+                target === currentUser.username
+            ) {
+
+                stopTyping();
+
+                return;
+
+            }
+
+
+            // اگر گیرنده تغییر کرده باشد، وضعیت قبلی متوقف شود
+
+            if (
+                isTyping &&
+                typingTarget !== target
+            ) {
+
+                stopTyping();
+
+            }
+
+
+            // ارسال وضعیت شروع تایپ
+
+            if (!isTyping) {
+
+                sendTypingStatus(true, target);
+
+            }
+
+
+            // تمدید تایمر توقف خودکار تایپ
+
+            if (typingTimeout !== null) {
+
+                clearTimeout(typingTimeout);
+
+            }
+
+
+            typingTimeout = setTimeout(function() {
+
+                stopTyping();
+
+            }, 1200);
+
+        }
+
+
+        // پاک کردن وضعیت تایپ هنگام تغییر گیرنده
+
+        function handleTargetChange() {
+
+            stopTyping();
+
+            clearTypingIndicator();
 
         }
 
@@ -738,6 +1197,13 @@
                 readSentMessages.clear();
 
 
+                // پاک کردن وضعیت تایپ قبلی
+
+                stopTyping();
+
+                clearTypingIndicator();
+
+
                 // ایجاد اتصال WebSocket
 
                 socket = new WebSocket(WS_URL);
@@ -785,15 +1251,52 @@
                     }
 
 
-                    
+                    // دریافت وضعیت تایپ کاربر مقابل
+
+                    if (data.type === "typing") {
+
+                        const target =
+                            document.getElementById("target").value.trim();
+
+
+                        // فقط وضعیت گیرنده فعلی نمایش داده شود
+
+                        if (data.username !== target) {
+
+                            return;
+
+                        }
+
+
+                        // نمایش وضعیت شروع تایپ
+
+                        if (data.is_typing === true) {
+
+                            showTypingIndicator(data.username);
+
+                        }
+
+
+                        // پاک کردن وضعیت توقف تایپ
+
+                        else if (data.is_typing === false) {
+
+                            clearTypingIndicator(data.username);
+
+                        }
+
+                    }
+
+
                     // نمایش وضعیت آنلاین، آفلاین و آخرین بازدید کاربران
 
-                    if (data.type === "online_users") {
+                    else if (data.type === "online_users") {
 
                         const onlineBox =
                             document.getElementById("online-users");
 
                         // پاک کردن فهرست قبلی
+
                         onlineBox.replaceChildren();
 
                         if (Array.isArray(data.users) && data.users.length > 0) {
@@ -801,20 +1304,24 @@
                             data.users.forEach(function(user) {
 
                                 // ساخت ردیف کاربر
+
                                 const userRow = document.createElement("div");
 
                                 userRow.className = "user-status";
 
                                 // نمایش نام کامل و نام کاربری
+
                                 const userName = document.createElement("span");
 
                                 userName.textContent =
                                     user.full_name + " (" + user.username + ")";
 
                                 // ساخت بخش وضعیت کاربر
+
                                 const status = document.createElement("span");
 
                                 // بررسی وضعیت اتصال کاربر
+
                                 if (user.is_online) {
 
                                     status.textContent = "آنلاین";
@@ -824,6 +1331,7 @@
                                 }
 
                                 // کاربر آفلاین است و سابقه بازدید دارد
+
                                 else if (user.last_seen) {
 
                                     const lastSeenDate =
@@ -838,6 +1346,7 @@
                                 }
 
                                 // کاربر هنوز سابقه بازدید ندارد
+
                                 else {
 
                                     status.textContent =
@@ -865,10 +1374,13 @@
                     }
 
 
-
                     // دریافت تاریخچه پیام‌ها
 
                     else if (data.type === "message_history") {
+
+                        // ذخیره شناسه گفت‌وگوی فعال
+
+                        currentConversationId = data.conversation_id;
 
                         displayConversationTitle(data);
 
@@ -885,13 +1397,32 @@
 
                                 if (
                                     currentUser &&
-                                    message.sender_id !== currentUser.user_id &&
+                                    Number(message.sender_id) !==
+                                    Number(currentUser.user_id) &&
                                     message.id
                                 ) {
 
                                     // ذخیره شناسه پیام دریافتی
 
                                     receivedMessages.add(message.id);
+
+
+                                    // ارسال رسید تحویل پیام تاریخچه
+
+                                    if (
+                                        socket &&
+                                        socket.readyState === WebSocket.OPEN
+                                    ) {
+
+                                        socket.send(JSON.stringify({
+
+                                            type: "message_delivered",
+
+                                            message_id: message.id
+
+                                        }));
+
+                                    }
 
                                 }
 
@@ -903,6 +1434,106 @@
                             markVisibleMessagesAsRead();
 
                         }
+
+                    }
+
+
+                    // دریافت نتایج جست‌وجوی پیام‌ها
+
+                    else if (data.type === "search_results") {
+
+                        // دریافت محل نمایش نتایج
+
+                        const resultsBox =
+                            document.getElementById("search-results");
+
+
+                        // پاک کردن نتایج جست‌وجوی قبلی
+
+                        resultsBox.replaceChildren();
+
+
+                        // نمایش تعداد نتایج
+
+                        const heading = document.createElement("p");
+
+                        heading.textContent =
+                            "تعداد نتایج: " + data.results.length;
+
+                        resultsBox.appendChild(heading);
+
+
+                        // بررسی خالی بودن نتایج
+
+                        if (data.results.length === 0) {
+
+                            const emptyMessage =
+                                document.createElement("p");
+
+                            emptyMessage.textContent =
+                                "پیامی با این عبارت پیدا نشد.";
+
+                            resultsBox.appendChild(emptyMessage);
+
+                        }
+
+
+                        // نمایش تک‌تک نتایج
+
+                        data.results.forEach(function(message) {
+
+                            // ساخت ظرف هر نتیجه
+
+                            const resultItem =
+                                document.createElement("div");
+
+
+                            // ساخت نام فرستنده
+
+                            const sender =
+                                document.createElement("p");
+
+                            sender.textContent =
+                                message.full_name ||
+                                message.username ||
+                                "کاربر";
+
+                            resultItem.appendChild(sender);
+
+
+                            // ساخت متن پیام
+
+                            const messageContent =
+                                document.createElement("p");
+
+                            messageContent.textContent =
+                                message.content;
+
+                            resultItem.appendChild(messageContent);
+
+
+                            // ساخت زمان پیام
+
+                            const messageDate =
+                                document.createElement("p");
+
+                            if (message.created_at) {
+
+                                messageDate.textContent =
+                                    new Date(
+                                        message.created_at
+                                    ).toLocaleString("fa-IR");
+
+                            }
+
+                            resultItem.appendChild(messageDate);
+
+
+                            // اضافه کردن نتیجه به صفحه
+
+                            resultsBox.appendChild(resultItem);
+
+                        });
 
                     }
 
@@ -919,6 +1550,11 @@
                     // دریافت پیام جدید
 
                     else if (data.type === "new_message") {
+
+                        // اگر فرستنده همان فرد تایپ‌کننده است، نشانگر پاک شود
+
+                        clearTypingIndicator(data.username);
+
 
                         // نمایش پیام دریافتی
 
@@ -962,6 +1598,31 @@
                     }
 
 
+                    // دریافت پیام ویرایش‌شده
+
+                    else if (data.type === "message_edited") {
+
+                        updateEditedMessage(
+                            data.message_id,
+                            data.content
+                        );
+
+                    }
+
+
+
+                    // دریافت رویداد حذف پیام
+
+                    else if (data.type === "message_deleted") {
+
+                        updateDeletedMessage(
+                            data.message_id
+                        );
+
+                    }
+
+
+
                     // دریافت تأییدیه تحویل پیام توسط فرستنده
 
                     else if (data.type === "message_delivered") {
@@ -1000,6 +1661,10 @@
                 // هنگام قطع اتصال
 
                 socket.onclose = function() {
+
+                    stopTyping();
+
+                    clearTypingIndicator();
 
                     setStatus("اتصال قطع شد");
 
@@ -1100,7 +1765,15 @@
 
             try {
 
+                // توقف وضعیت تایپ پیش از ارسال پیام
+
+                stopTyping();
+
+
+                // ارسال پیام
+
                 socket.send(JSON.stringify(data));
+
 
                 // پاک کردن فیلد پیام پس از ارسال موفق
 
@@ -1125,9 +1798,261 @@
         }
 
 
+        // جست‌وجو در پیام‌های گفت‌وگوی فعال
+
+        function searchMessages() {
+
+            // دریافت عبارت جست‌وجو
+
+            const input =
+                document.getElementById("search-keyword");
+
+            const keyword = input.value.trim();
+
+
+            // بررسی خالی نبودن عبارت
+
+            if (!keyword) {
+
+                alert("عبارت جست‌وجو را وارد کنید");
+
+                return;
+
+            }
+
+
+            // بررسی اتصال WebSocket
+
+            if (
+                !socket ||
+                socket.readyState !== WebSocket.OPEN
+            ) {
+
+                alert("اتصال به پیام‌رسان برقرار نیست.");
+
+                return;
+
+            }
+
+
+            // بررسی وجود گفت‌وگوی فعال
+
+            if (!currentConversationId) {
+
+                alert("ابتدا یک گفت‌وگو را باز کنید.");
+
+                return;
+
+            }
+
+
+            // ارسال درخواست جست‌وجو به سرور
+
+            try {
+
+                socket.send(JSON.stringify({
+
+                    type: "message_search",
+
+                    conversation_id: currentConversationId,
+
+                    keyword: keyword
+
+                }));
+
+            }
+
+            catch (error) {
+
+                console.error(
+                    "خطا در ارسال درخواست جست‌وجو:",
+                    error
+                );
+
+                alert("ارسال درخواست جست‌وجو ناموفق بود.");
+
+            }
+
+        }
+
+
+        // ویرایش پیام ارسالی
+
+        function editMessage(messageId, oldContent) {
+
+            // بررسی اتصال WebSocket
+
+            if (
+                !socket ||
+                socket.readyState !== WebSocket.OPEN
+            ) {
+
+                alert("اتصال به سرور برقرار نیست");
+
+                return;
+
+            }
+
+
+            // دریافت متن جدید از کاربر
+
+            const newContent = prompt(
+                "متن جدید پیام را وارد کنید:",
+                oldContent
+            );
+
+
+            // لغو عملیات توسط کاربر
+
+            if (newContent === null) {
+
+                return;
+
+            }       
+
+
+            // حذف فاصله‌های ابتدا و انتهای متن
+
+            const cleanedContent = newContent.trim();
+
+
+            // بررسی خالی نبودن متن
+
+            if (!cleanedContent) {
+
+                alert("متن پیام نمی‌تواند خالی باشد");
+
+                return;
+
+            }
+
+
+            // جلوگیری از ارسال متن بدون تغییر
+
+            if (cleanedContent === oldContent) {
+
+                return;
+
+            }
+
+
+            // آماده‌سازی درخواست ویرایش
+
+            const data = {
+
+                type: "message_edit",
+
+                message_id: Number(messageId),
+
+                content: cleanedContent
+
+            };
+
+
+            // ارسال درخواست به سرور
+
+            try {
+
+                socket.send(JSON.stringify(data));
+
+            }
+
+            catch (error) {
+
+                console.error(
+                    "خطا در ارسال درخواست ویرایش:",
+                    error
+                );
+
+                alert("ارسال درخواست ویرایش ناموفق بود");
+
+            }
+
+        }
+
+
+
+
+
+        // حذف پیام ارسالی
+
+        function deleteMessage(messageId) {
+
+            // بررسی اتصال WebSocket
+
+            if (
+                !socket ||
+                socket.readyState !== WebSocket.OPEN
+            ) {
+
+                alert("اتصال به سرور برقرار نیست");
+
+                return;
+
+            }
+
+
+            // دریافت تأیید از کاربر
+
+            const confirmed = confirm(
+                "آیا مطمئن هستید که می‌خواهید این پیام را برای همه حذف کنید؟"
+            );
+
+
+            // لغو عملیات توسط کاربر
+
+            if (!confirmed) {
+
+                return;
+
+            }
+
+
+            // آماده‌سازی درخواست حذف
+
+            const data = {
+
+                type: "message_delete",
+
+                message_id: Number(messageId)
+
+            };
+
+
+            // ارسال درخواست به سرور
+
+            try {
+
+                socket.send(JSON.stringify(data));
+
+            }
+
+            catch (error) {
+
+                console.error(
+                    "خطا در ارسال درخواست حذف:",
+                    error
+                );
+
+                alert("ارسال درخواست حذف ناموفق بود");
+
+            }
+
+        }
+
+
         // قطع اتصال WebSocket
 
         function disconnect() {
+
+            // توقف وضعیت تایپ
+
+            stopTyping();
+
+            // پاک کردن وضعیت تایپ دریافتی
+
+            clearTypingIndicator();
+
 
             if (socket) {
 
@@ -1209,9 +2134,52 @@
             readSentMessages.clear();
 
 
+            // پاک کردن وضعیت تایپ
+
+            stopTyping();
+
+            clearTypingIndicator();
+
+
             setStatus("از حساب خارج شدید");
 
         }
+
+
+        // تشخیص تایپ کاربر
+
+        document.getElementById("message").addEventListener(
+            "input",
+            function() {
+
+                handleTypingInput();
+
+            }
+        );
+
+
+        // توقف تایپ هنگام تغییر گیرنده
+
+        document.getElementById("target").addEventListener(
+            "change",
+            function() {
+
+                handleTargetChange();
+
+            }
+        );
+
+
+        // توقف تایپ هنگام خروج از فیلد پیام
+
+        document.getElementById("message").addEventListener(
+            "blur",
+            function() {
+
+                stopTyping();
+
+            }
+        );
 
 
         // ارسال پیام با کلید Enter
@@ -1221,6 +2189,8 @@
             function(event) {
 
                 if (event.key === "Enter") {
+
+                    event.preventDefault();
 
                     sendMessage();
 

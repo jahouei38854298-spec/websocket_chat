@@ -346,6 +346,54 @@ def is_conversation_member(user_id, conversation_id):
         connection.close()
 
 
+
+# دریافت تمام اعضای یک گفت‌وگو
+def get_conversation_members(conversation_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT
+                    users.id,
+                    users.username,
+                    users.full_name
+                FROM conversation_members
+
+                JOIN users
+                    ON conversation_members.user_id = users.id
+
+                WHERE conversation_members.conversation_id = %s
+
+                ORDER BY users.username
+                """,
+                (conversation_id,)
+            )
+
+            results = cursor.fetchall()
+
+            members = []
+
+            for row in results:
+
+                members.append({
+                    "user_id": row[0],
+                    "username": row[1],
+                    "full_name": row[2]
+                })
+
+            return members
+
+    finally:
+
+        connection.close()
+
+
+
 # ذخیره پیام با زمان انقضای ۲۴ ساعته
 def save_message(sender_id, conversation_id, content):
 
@@ -390,6 +438,106 @@ def save_message(sender_id, conversation_id, content):
 
 
 
+# ویرایش پیام توسط فرستنده اصلی
+def edit_message(message_id, sender_id, conversation_id, new_content):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE messages
+
+                SET
+                    content = %s,
+                    edited_at = NOW()
+
+                WHERE
+                    id = %s
+                    AND sender_id = %s
+                    AND conversation_id = %s
+                    AND deleted_at IS NULL
+                    AND expires_at > NOW()
+                """,
+                (
+                    new_content,
+                    message_id,
+                    sender_id,
+                    conversation_id
+                )
+            )
+
+            affected_rows = cursor.rowcount
+
+        connection.commit()
+
+        return affected_rows > 0
+
+    except Exception:
+
+        connection.rollback()
+
+        raise
+
+    finally:
+
+        connection.close()
+
+
+
+
+# حذف نرم پیام توسط فرستنده اصلی
+
+def delete_message(message_id, sender_id, conversation_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE messages
+
+                SET deleted_at = NOW()
+
+                WHERE
+                    id = %s
+                    AND sender_id = %s
+                    AND conversation_id = %s
+                    AND deleted_at IS NULL
+                    AND expires_at > NOW()
+                """,
+                (
+                    message_id,
+                    sender_id,
+                    conversation_id
+                )
+            )
+
+            affected_rows = cursor.rowcount
+
+        connection.commit()
+
+        return affected_rows > 0
+
+    except Exception:
+
+        connection.rollback()
+
+        raise
+
+    finally:
+
+        connection.close()
+
+
+
+
 # دریافت تاریخچه پیام‌های منقضی‌نشده
 def get_conversation_messages(conversation_id):
 
@@ -408,6 +556,7 @@ def get_conversation_messages(conversation_id):
                     messages.content,
                     messages.created_at,
                     messages.expires_at,
+                    messages.edited_at,
                     users.username,
                     users.full_name
                 FROM messages
@@ -415,6 +564,7 @@ def get_conversation_messages(conversation_id):
                     ON messages.sender_id = users.id
                 WHERE messages.conversation_id = %s
                   AND messages.expires_at > NOW()
+                  AND messages.deleted_at IS NULL
                 ORDER BY messages.created_at ASC
                 """,
                 (conversation_id,)
@@ -433,8 +583,82 @@ def get_conversation_messages(conversation_id):
                     "content": row[3],
                     "created_at": row[4],
                     "expires_at": row[5],
-                    "username": row[6],
-                    "full_name": row[7]
+                    "edited_at": row[6],
+                    "username": row[7],
+                    "full_name": row[8]
+                })
+
+            return messages
+
+    finally:
+
+        connection.close()
+
+
+
+# جست‌وجو در پیام‌های یک گفت‌وگو
+def search_conversation_messages(user_id, conversation_id, keyword):
+
+    # بررسی عضویت کاربر در گفت‌وگو
+    if not is_conversation_member(user_id, conversation_id):
+        return []
+
+    # حذف فاصله‌های اضافی ابتدا و انتهای عبارت
+    keyword = keyword.strip()
+
+    # جلوگیری از جست‌وجوی عبارت خالی
+    if not keyword:
+        return []
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT
+                    messages.id,
+                    messages.sender_id,
+                    messages.conversation_id,
+                    messages.content,
+                    messages.created_at,
+                    messages.expires_at,
+                    messages.edited_at,
+                    users.username,
+                    users.full_name
+                FROM messages
+                JOIN users
+                    ON messages.sender_id = users.id
+                WHERE messages.conversation_id = %s
+                  AND messages.content LIKE %s
+                  AND messages.expires_at > NOW()
+                  AND messages.deleted_at IS NULL
+                ORDER BY messages.created_at DESC
+                """,
+                (
+                    conversation_id,
+                    f"%{keyword}%"
+                )
+            )
+
+            results = cursor.fetchall()
+
+            messages = []
+
+            for row in results:
+
+                messages.append({
+                    "id": row[0],
+                    "sender_id": row[1],
+                    "conversation_id": row[2],
+                    "content": row[3],
+                    "created_at": row[4],
+                    "expires_at": row[5],
+                    "edited_at": row[6],
+                    "username": row[7],
+                    "full_name": row[8]
                 })
 
             return messages
@@ -643,6 +867,7 @@ def mark_message_read(message_id, user_id):
 
 
 
+
 def get_message_sender_info(message_id):
 
     connection = get_connection()
@@ -655,7 +880,9 @@ def get_message_sender_info(message_id):
                 """
                 SELECT
                     m.sender_id,
-                    u.username
+                    u.username,
+                    m.conversation_id,
+                    m.expires_at
 
                 FROM messages AS m
 
@@ -674,12 +901,15 @@ def get_message_sender_info(message_id):
 
             return {
                 "sender_id": result[0],
-                "username": result[1]
+                "username": result[1],
+                "conversation_id": result[2],
+                "expires_at": result[3]
             }
 
     finally:
 
         connection.close()
+
 
 
 
