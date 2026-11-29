@@ -35,3 +35,8 @@ cookies.txt
 
 # Corrupted temporary files
 database_corrupted.py.txt
+uploads/
+
+# Project backups
+backups/
+*.backup_stage*
