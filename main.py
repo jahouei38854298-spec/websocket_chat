@@ -2,6 +2,8 @@
 import json
 import asyncio
 import os
+import uuid
+from pathlib import Path
 
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -13,10 +15,13 @@ from fastapi import (
     HTTPException,
     Request,
     WebSocket,
-    WebSocketDisconnect
+    WebSocketDisconnect,
+    UploadFile,
+    File
 )
 
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from pydantic import BaseModel, Field
 
@@ -44,7 +49,14 @@ from database import (
     delete_message,
     get_conversation_members,
     search_conversation_messages,
-    get_message_receipts
+    get_message_receipts,
+    save_message_attachment,
+    save_message_with_attachment,
+    get_attachments_for_messages,
+    get_attachment_for_download,
+    get_conversation_info,
+    create_group_conversation,
+    add_group_members
 )
 
 
@@ -60,6 +72,30 @@ if not SESSION_SECRET_KEY:
     raise RuntimeError(
         "SESSION_SECRET_KEY is not configured"
     )
+
+
+# ==========================================
+# تنظیمات ارسال فایل و تصویر
+# ==========================================
+
+UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
+
+UPLOAD_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+# حداکثر حجم هر فایل: 10 مگابایت
+MAX_FILE_SIZE = 10 * 1024 * 1024
+
+# انواع فایل‌های مجاز
+ALLOWED_MIME_TYPES = {
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "application/pdf",
+    "text/plain"
+}
 
 
 # ==========================================
@@ -340,6 +376,610 @@ async def logout(request: Request):
 
 
 # ==========================================
+
+# ==========================================
+# API آپلود فایل و تصویر
+# ==========================================
+
+
+# ==========================================
+# API ساخت گروه
+# ==========================================
+
+@app.post("/groups")
+async def create_group_api(
+    data: dict,
+    request: Request
+):
+
+    user_id = request.session.get("user_id")
+    username = request.session.get("username")
+
+    if not user_id or not username:
+        raise HTTPException(
+            status_code=401,
+            detail="ابتدا وارد حساب کاربری شوید."
+        )
+
+    user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if user is None or user["id"] != user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="نشست کاربر معتبر نیست."
+        )
+
+    title = data.get("title")
+    usernames = data.get("usernames")
+
+    if not isinstance(title, str) or not title.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="نام گروه الزامی است."
+        )
+
+    title = title.strip()
+
+    if len(title) > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="نام گروه حداکثر ۱۰۰ کاراکتر باشد."
+        )
+
+    if (
+        not isinstance(usernames, list)
+        or len(usernames) > 30
+        or not all(isinstance(name, str) for name in usernames)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="فهرست اعضای گروه معتبر نیست."
+        )
+
+    member_ids = []
+
+    for member_username in usernames:
+
+        member_username = member_username.strip()
+
+        if not member_username:
+            continue
+
+        member_id = await asyncio.to_thread(
+            get_user_id,
+            member_username
+        )
+
+        if member_id is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"کاربر {member_username} پیدا نشد."
+            )
+
+        member_ids.append(member_id)
+
+    try:
+
+        conversation_id = await asyncio.to_thread(
+            create_group_conversation,
+            user_id,
+            title,
+            member_ids
+        )
+
+    except Exception as error:
+
+        print("Group creation error:", error)
+
+        raise HTTPException(
+            status_code=500,
+            detail="ساخت گروه با خطا مواجه شد."
+        )
+
+    return {
+        "conversation_id": conversation_id,
+        "title": title,
+        "message": "گروه با موفقیت ساخته شد."
+    }
+
+
+# ==========================================
+# API افزودن عضو به گروه
+# ==========================================
+
+@app.post("/groups/{conversation_id}/members")
+async def add_group_members_api(
+    conversation_id: int,
+    data: dict,
+    request: Request
+):
+
+    user_id = request.session.get("user_id")
+    username = request.session.get("username")
+
+    if not user_id or not username:
+        raise HTTPException(
+            status_code=401,
+            detail="ابتدا وارد حساب کاربری شوید."
+        )
+
+    user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if user is None or user["id"] != user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="نشست کاربر معتبر نیست."
+        )
+
+    usernames = data.get("usernames")
+
+    if (
+        not isinstance(usernames, list)
+        or not all(isinstance(name, str) for name in usernames)
+        or len(usernames) > 30
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="فهرست کاربران معتبر نیست."
+        )
+
+    member_ids = []
+
+    for member_username in usernames:
+
+        member_username = member_username.strip()
+
+        if not member_username:
+            continue
+
+        member_id = await asyncio.to_thread(
+            get_user_id,
+            member_username
+        )
+
+        if member_id is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"کاربر {member_username} پیدا نشد."
+            )
+
+        member_ids.append(member_id)
+
+    try:
+
+        result = await asyncio.to_thread(
+            add_group_members,
+            conversation_id,
+            user_id,
+            member_ids
+        )
+
+    except Exception as error:
+
+        print("Add group member error:", error)
+
+        raise HTTPException(
+            status_code=500,
+            detail="افزودن اعضا با خطا مواجه شد."
+        )
+
+    if not result:
+        raise HTTPException(
+            status_code=403,
+            detail="فقط سازنده گروه اجازه افزودن عضو دارد."
+        )
+
+    return {
+        "message": "اعضای جدید با موفقیت اضافه شدند.",
+        "conversation_id": conversation_id
+    }
+
+
+@app.post("/upload/{conversation_id}")
+async def upload_attachment(
+    conversation_id: int,
+    request: Request,
+    upload: UploadFile = File(...)
+):
+
+    temp_path = None
+    stored_path = None
+    database_saved = False
+
+    try:
+
+        # دریافت اطلاعات نشست
+        session = request.session
+
+        user_id = session.get("user_id")
+        username = session.get("username")
+
+        if not user_id or not username:
+            raise HTTPException(
+                status_code=401,
+                detail="ابتدا وارد حساب کاربری شوید."
+            )
+
+        # تأیید هویت واقعی کاربر
+        user = await asyncio.to_thread(
+            get_user_by_username,
+            username
+        )
+
+        if user is None or user["id"] != user_id:
+            raise HTTPException(
+                status_code=401,
+                detail="نشست کاربر معتبر نیست."
+            )
+
+        # بررسی عضویت در گفت‌وگو
+        is_member = await asyncio.to_thread(
+            is_conversation_member,
+            user_id,
+            conversation_id
+        )
+
+        if not is_member:
+            raise HTTPException(
+                status_code=403,
+                detail="شما عضو این گفت‌وگو نیستید."
+            )
+
+        # بررسی نام فایل
+        original_name = (
+            upload.filename or ""
+        ).replace("\\", "/").split("/")[-1]
+
+        original_name = "".join(
+            char for char in original_name
+            if ord(char) >= 32
+        ).strip()
+
+        if not original_name or len(original_name) > 255:
+            raise HTTPException(
+                status_code=400,
+                detail="نام فایل معتبر نیست."
+            )
+
+        # تعیین نوع فایل بر اساس پسوند
+        extension = Path(original_name).suffix.lower()
+
+        extension_to_mime = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".pdf": "application/pdf",
+            ".txt": "text/plain"
+        }
+
+        expected_mime = extension_to_mime.get(extension)
+
+        actual_mime = (
+            upload.content_type or ""
+        ).split(";")[0].strip().lower()
+
+        if (
+            expected_mime is None
+            or expected_mime not in ALLOWED_MIME_TYPES
+            or actual_mime != expected_mime
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="نوع فایل یا پسوند آن مجاز نیست."
+            )
+
+        # ایجاد نام تصادفی برای ذخیره فایل
+        stored_name = uuid.uuid4().hex + extension
+
+        temp_path = UPLOAD_DIR / (
+            stored_name + ".part"
+        )
+
+        stored_path = UPLOAD_DIR / stored_name
+
+        # ذخیره قطعه‌ای و کنترل حجم فایل
+        file_size = 0
+        file_header = b""
+
+        with temp_path.open("wb") as destination:
+
+            while True:
+
+                chunk = await upload.read(1024 * 1024)
+
+                if not chunk:
+                    break
+
+                file_size += len(chunk)
+
+                if file_size > MAX_FILE_SIZE:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="حجم فایل بیشتر از ۱۰ مگابایت است."
+                    )
+
+                if len(file_header) < 12:
+                    needed = 12 - len(file_header)
+                    file_header += chunk[:needed]
+
+                destination.write(chunk)
+
+        if file_size == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="فایل خالی است."
+            )
+
+        # بررسی امضای واقعی فایل
+        valid_signature = False
+
+        if expected_mime == "image/jpeg":
+            valid_signature = file_header.startswith(
+                b"\xff\xd8\xff"
+            )
+
+        elif expected_mime == "image/png":
+            valid_signature = file_header.startswith(
+                b"\x89PNG\r\n\x1a\n"
+            )
+
+        elif expected_mime == "image/webp":
+            valid_signature = (
+                file_header[:4] == b"RIFF"
+                and file_header[8:12] == b"WEBP"
+            )
+
+        elif expected_mime == "application/pdf":
+            valid_signature = file_header.startswith(
+                b"%PDF-"
+            )
+
+        elif expected_mime == "text/plain":
+            try:
+                file_content = temp_path.read_bytes()
+                file_content.decode("utf-8-sig")
+                valid_signature = b"\x00" not in file_content
+            except UnicodeDecodeError:
+                valid_signature = False
+
+        if not valid_signature:
+            raise HTTPException(
+                status_code=400,
+                detail="محتوای واقعی فایل با نوع اعلام‌شده مطابقت ندارد."
+            )
+
+        # انتقال فایل موقت به محل نهایی
+        os.replace(
+            temp_path,
+            stored_path
+        )
+
+        # ثبت پیام و پیوست در یک تراکنش
+        result = await asyncio.to_thread(
+            save_message_with_attachment,
+            user_id,
+            conversation_id,
+            "[attachment]",
+            original_name,
+            stored_name,
+            expected_mime,
+            file_size
+        )
+
+        database_saved = True
+
+        message_id = result["message_id"]
+        attachment_id = result["attachment_id"]
+
+        created_at = datetime.now().isoformat()
+
+        # اطلاعات مجاز پیوست برای کاربران
+        attachment_data = {
+            "id": attachment_id,
+            "original_name": original_name,
+            "mime_type": expected_mime,
+            "file_size": file_size
+        }
+
+        # ساخت پیام برای ارسال زنده
+        message_data = {
+            "type": "new_message",
+            "id": message_id,
+            "sender_id": user_id,
+            "username": username,
+            "full_name": user["full_name"],
+            "conversation_id": conversation_id,
+            "content": "[attachment]",
+            "created_at": created_at,
+            "attachments": [attachment_data]
+        }
+
+        # دریافت اعضای گفت‌وگو
+        members = await asyncio.to_thread(
+            get_conversation_members,
+            conversation_id
+        )
+
+        # اطلاع‌رسانی به تمام اعضا
+        for member in members:
+
+            if member["user_id"] == user_id:
+
+                sender_data = message_data.copy()
+                sender_data["type"] = "message_sent"
+
+                await send_to_user(
+                    member["username"],
+                    sender_data
+                )
+
+            else:
+
+                await send_to_user(
+                    member["username"],
+                    message_data
+                )
+
+        return {
+            "success": True,
+            "message_id": message_id,
+            "attachment": attachment_data,
+            "message": "فایل با موفقیت ارسال شد."
+        }
+
+    except HTTPException:
+
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
+
+        if (
+            not database_saved
+            and stored_path
+            and stored_path.exists()
+        ):
+            stored_path.unlink()
+
+        raise
+
+    except Exception as error:
+
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
+
+        if (
+            not database_saved
+            and stored_path
+            and stored_path.exists()
+        ):
+            stored_path.unlink()
+
+        print(
+            f"خطا در آپلود فایل: {error}"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="در ذخیره فایل خطایی رخ داد."
+        )
+
+    finally:
+
+        await upload.close()
+
+
+
+
+
+# ==========================================
+# API دانلود فایل و تصویر
+# ==========================================
+
+@app.get("/attachments/{attachment_id}")
+async def download_attachment(
+    attachment_id: int,
+    request: Request
+):
+
+    # بررسی نشست کاربر
+    session = request.session
+
+    user_id = session.get("user_id")
+    username = session.get("username")
+
+    if not user_id or not username:
+        raise HTTPException(
+            status_code=401,
+            detail="ابتدا وارد حساب کاربری شوید."
+        )
+
+    # تأیید هویت کاربر
+    user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if user is None or user["id"] != user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="نشست کاربر معتبر نیست."
+        )
+
+    # دریافت اطلاعات پیوست و پیام مربوط به آن
+    attachment = await asyncio.to_thread(
+        get_attachment_for_download,
+        attachment_id
+    )
+
+    if attachment is None:
+        raise HTTPException(
+            status_code=404,
+            detail="فایل موردنظر پیدا نشد."
+        )
+
+    # بررسی عضویت کاربر در گفت‌وگو
+    is_member = await asyncio.to_thread(
+        is_conversation_member,
+        user_id,
+        attachment["conversation_id"]
+    )
+
+    if not is_member:
+        raise HTTPException(
+            status_code=403,
+            detail="شما اجازه دریافت این فایل را ندارید."
+        )
+
+    # جلوگیری از دانلود پیام حذف‌شده یا منقضی‌شده
+    if not attachment["is_available"]:
+        raise HTTPException(
+            status_code=410,
+            detail="این فایل دیگر در دسترس نیست."
+        )
+
+    # بررسی نام داخلی فایل و جلوگیری از Path Traversal
+    stored_name = attachment["stored_name"]
+
+    if (
+        not stored_name
+        or Path(stored_name).name != stored_name
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="مسیر فایل معتبر نیست."
+        )
+
+    file_path = (
+        UPLOAD_DIR / stored_name
+    ).resolve()
+
+    if file_path.parent != UPLOAD_DIR.resolve():
+        raise HTTPException(
+            status_code=404,
+            detail="مسیر فایل معتبر نیست."
+        )
+
+    if not file_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="فایل روی سرور وجود ندارد."
+        )
+
+    # ارسال فایل با نام اصلی برای کاربر
+    return FileResponse(
+        path=file_path,
+        media_type=attachment["mime_type"],
+        filename=attachment["original_name"]
+    )
+
+
+
 # 13. نگهداری اتصال کاربران آنلاین
 # ==========================================
 
@@ -489,7 +1129,8 @@ async def send_online_users():
 
 async def send_message_history(
     websocket,
-    username
+    username,
+    only_conversation_id=None
 ):
 
     print(
@@ -517,6 +1158,14 @@ async def send_message_history(
         get_user_conversations,
         user_id
     )
+
+    if only_conversation_id is not None:
+
+        conversations = [
+            conversation
+            for conversation in conversations
+            if conversation["conversation_id"] == only_conversation_id
+        ]
 
     print(
         f"تعداد گفت‌وگوهای {username}: "
@@ -562,10 +1211,31 @@ async def send_message_history(
 
         # دریافت رسیدهای پیام‌های ارسالی از دیتابیس
 
-        receipts = await asyncio.to_thread(
-            get_message_receipts,
-            sent_message_ids,
-            conversation["other_user_id"]
+        if (
+            conversation["conversation_type"] == "private"
+            and conversation["other_user_id"] is not None
+        ):
+
+            receipts = await asyncio.to_thread(
+                get_message_receipts,
+                sent_message_ids,
+                conversation["other_user_id"]
+            )
+
+        else:
+
+            receipts = {}
+
+        # دریافت گروهی پیوست‌های تمام پیام‌های تاریخچه
+
+        message_ids = [
+            message["id"]
+            for message in history
+        ]
+
+        attachments_by_message = await asyncio.to_thread(
+            get_attachments_for_messages,
+            message_ids
         )
 
         messages_data = []
@@ -578,6 +1248,31 @@ async def send_message_history(
                 message["id"],
                 {}
             )
+
+            # دریافت پیوست‌های پیام از اطلاعات گروهی
+
+            attachments = attachments_by_message.get(
+                message["id"],
+                []
+            )
+
+            # آماده‌سازی اطلاعات مجاز پیوست‌ها برای مرورگر
+
+            attachments_data = []
+
+            for attachment in attachments:
+
+                attachments_data.append({
+
+                    "id": attachment["id"],
+
+                    "original_name": attachment["original_name"],
+
+                    "mime_type": attachment["mime_type"],
+
+                    "file_size": attachment["file_size"]
+
+                })
 
             # تعیین وضعیت پیام ارسالی
 
@@ -617,6 +1312,8 @@ async def send_message_history(
                     else None
                 ),
 
+                "attachments": attachments_data,
+
                 "delivery_status": delivery_status
 
             })
@@ -638,6 +1335,8 @@ async def send_message_history(
             "other_full_name": conversation[
                 "other_full_name"
             ],
+
+            "is_selected": only_conversation_id is not None,
 
             "messages": messages_data
 
@@ -1393,6 +2092,47 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             # ==================================
+            # بازکردن یک گفت‌وگوی مشخص
+            # ==================================
+
+            if data.get("type") == "open_conversation":
+
+                requested_id = data.get("conversation_id")
+
+                if (
+                    not isinstance(requested_id, int)
+                    or isinstance(requested_id, bool)
+                    or requested_id <= 0
+                ):
+                    continue
+
+                is_member = await asyncio.to_thread(
+                    is_conversation_member,
+                    user_id,
+                    requested_id
+                )
+
+                if not is_member:
+
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "app_error",
+                            "message": "عضویت شما در این گفت‌وگو تأیید نشد."
+                        }, ensure_ascii=False)
+                    )
+
+                    continue
+
+                await send_message_history(
+                    websocket,
+                    username,
+                    only_conversation_id=requested_id
+                )
+
+                continue
+
+
+            # ==================================
             # دریافت تأیید تحویل
             # ==================================
 
@@ -1582,6 +2322,141 @@ async def websocket_endpoint(websocket: WebSocket):
                 )
 
                 continue
+
+            # ==================================
+            # دریافت پیام گروهی
+            # ==================================
+
+            if data.get("type") == "group_message":
+
+                conversation_id = data.get("conversation_id")
+                message_text = data.get("message")
+
+                if (
+                    not isinstance(conversation_id, int)
+                    or isinstance(conversation_id, bool)
+                    or conversation_id <= 0
+                    or not isinstance(message_text, str)
+                ):
+
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "app_error",
+                            "message": "اطلاعات پیام گروهی معتبر نیست."
+                        }, ensure_ascii=False)
+                    )
+
+                    continue
+
+                message_text = message_text.strip()
+
+                if not message_text or len(message_text) > 5000:
+
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "app_error",
+                            "message": "متن پیام خالی یا بیش از حد طولانی است."
+                        }, ensure_ascii=False)
+                    )
+
+                    continue
+
+                conversation_info = await asyncio.to_thread(
+                    get_conversation_info,
+                    conversation_id
+                )
+
+                if (
+                    conversation_info is None
+                    or conversation_info["conversation_type"] != "group"
+                ):
+
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "app_error",
+                            "message": "گروه موردنظر پیدا نشد."
+                        }, ensure_ascii=False)
+                    )
+
+                    continue
+
+                is_member = await asyncio.to_thread(
+                    is_conversation_member,
+                    user_id,
+                    conversation_id
+                )
+
+                if not is_member:
+
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "app_error",
+                            "message": "شما عضو این گروه نیستید."
+                        }, ensure_ascii=False)
+                    )
+
+                    continue
+
+                message_id = await asyncio.to_thread(
+                    save_message,
+                    user_id,
+                    conversation_id,
+                    message_text
+                )
+
+                group_message_data = {
+
+                    "type": "new_message",
+                    "id": message_id,
+                    "sender_id": user_id,
+                    "username": username,
+                    "full_name": user["full_name"],
+                    "conversation_id": conversation_id,
+                    "conversation_type": "group",
+                    "title": conversation_info["title"],
+                    "content": message_text,
+                    "created_at": datetime.now().isoformat()
+
+                }
+
+                sender_data = group_message_data.copy()
+                sender_data["type"] = "message_sent"
+
+                await send_to_user(
+                    username,
+                    sender_data,
+                    exclude_websocket=websocket
+                )
+
+                await websocket.send_text(
+                    json.dumps(
+                        sender_data,
+                        ensure_ascii=False
+                    )
+                )
+
+                members = await asyncio.to_thread(
+                    get_conversation_members,
+                    conversation_id
+                )
+
+                for member in members:
+
+                    if member["user_id"] == user_id:
+                        continue
+
+                    await send_to_user(
+                        member["username"],
+                        group_message_data
+                    )
+
+                print(
+                    f"پیام گروهی {message_id} "
+                    f"در گروه {conversation_id} ذخیره شد."
+                )
+
+                continue
+
 
             # ==================================
             # دریافت پیام معمولی
