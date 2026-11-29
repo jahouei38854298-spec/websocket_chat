@@ -704,6 +704,7 @@ def delete_expired_messages():
 
 
 # دریافت تمام گفت‌وگوهای یک کاربر
+
 def get_user_conversations(user_id):
 
     connection = get_connection()
@@ -718,44 +719,74 @@ def get_user_conversations(user_id):
                     c.id,
                     c.conversation_type,
                     c.title,
-                    other_user.id,
-                    other_user.username,
-                    other_user.full_name
+
+                    CASE
+                        WHEN c.conversation_type = 'private' THEN (
+                            SELECT u.id
+                            FROM conversation_members AS other_member
+                            JOIN users AS u
+                                ON u.id = other_member.user_id
+                            WHERE
+                                other_member.conversation_id = c.id
+                                AND other_member.user_id != %s
+                            LIMIT 1
+                        )
+                        ELSE NULL
+                    END AS other_user_id,
+
+                    CASE
+                        WHEN c.conversation_type = 'private' THEN (
+                            SELECT u.username
+                            FROM conversation_members AS other_member
+                            JOIN users AS u
+                                ON u.id = other_member.user_id
+                            WHERE
+                                other_member.conversation_id = c.id
+                                AND other_member.user_id != %s
+                            LIMIT 1
+                        )
+                        ELSE NULL
+                    END AS other_username,
+
+                    CASE
+                        WHEN c.conversation_type = 'private' THEN (
+                            SELECT u.full_name
+                            FROM conversation_members AS other_member
+                            JOIN users AS u
+                                ON u.id = other_member.user_id
+                            WHERE
+                                other_member.conversation_id = c.id
+                                AND other_member.user_id != %s
+                            LIMIT 1
+                        )
+                        ELSE NULL
+                    END AS other_full_name
+
                 FROM conversations AS c
 
                 JOIN conversation_members AS current_member
                     ON c.id = current_member.conversation_id
 
-                LEFT JOIN conversation_members AS other_member
-                    ON c.id = other_member.conversation_id
-                    AND other_member.user_id != %s
-
-                LEFT JOIN users AS other_user
-                    ON other_member.user_id = other_user.id
-
                 WHERE current_member.user_id = %s
 
                 ORDER BY c.created_at DESC
                 """,
-                (user_id, user_id)
+                (user_id, user_id, user_id, user_id)
             )
 
             results = cursor.fetchall()
 
-            conversations = []
-
-            for row in results:
-
-                conversations.append({
+            return [
+                {
                     "conversation_id": row[0],
                     "conversation_type": row[1],
                     "title": row[2],
                     "other_user_id": row[3],
                     "other_username": row[4],
                     "other_full_name": row[5]
-                })
-
-            return conversations
+                }
+                for row in results
+            ]
 
     finally:
 
@@ -957,6 +988,550 @@ def get_message_receipts(message_ids, receiver_id):
                 }
 
             return receipts
+
+    finally:
+
+        connection.close()
+
+# ثبت اطلاعات پیوست در پایگاه داده
+def save_message_attachment(
+    message_id,
+    original_name,
+    stored_name,
+    mime_type,
+    file_size
+):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                INSERT INTO message_attachments
+                (
+                    message_id,
+                    original_name,
+                    stored_name,
+                    mime_type,
+                    file_size
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (
+                    message_id,
+                    original_name,
+                    stored_name,
+                    mime_type,
+                    file_size
+                )
+            )
+
+            attachment_id = cursor.lastrowid
+
+        connection.commit()
+
+        return attachment_id
+
+    except Exception:
+
+        connection.rollback()
+
+        raise
+
+    finally:
+
+        connection.close()
+
+
+
+# دریافت پیوست‌های یک پیام
+def get_message_attachments(message_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    message_id,
+                    original_name,
+                    stored_name,
+                    mime_type,
+                    file_size,
+                    created_at
+                FROM message_attachments
+                WHERE message_id = %s
+                ORDER BY id ASC
+                """,
+                (message_id,)
+            )
+
+            results = cursor.fetchall()
+
+            attachments = []
+
+            for row in results:
+
+                attachments.append({
+                    "id": row[0],
+                    "message_id": row[1],
+                    "original_name": row[2],
+                    "stored_name": row[3],
+                    "mime_type": row[4],
+                    "file_size": row[5],
+                    "created_at": row[6]
+                })
+
+            return attachments
+
+    finally:
+
+        connection.close()
+
+
+# دریافت گروهی پیوست‌های چند پیام
+def get_attachments_for_messages(message_ids):
+
+    if not message_ids:
+        return {}
+
+    connection = get_connection()
+
+    try:
+
+        placeholders = ", ".join(
+            ["%s"] * len(message_ids)
+        )
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                f"""
+                SELECT
+                    id,
+                    message_id,
+                    original_name,
+                    stored_name,
+                    mime_type,
+                    file_size,
+                    created_at
+                FROM message_attachments
+                WHERE message_id IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                tuple(message_ids)
+            )
+
+            results = cursor.fetchall()
+
+            attachments_by_message = {}
+
+            for row in results:
+
+                message_id = row[1]
+
+                if message_id not in attachments_by_message:
+                    attachments_by_message[message_id] = []
+
+                attachments_by_message[message_id].append({
+
+                    "id": row[0],
+                    "message_id": row[1],
+                    "original_name": row[2],
+                    "stored_name": row[3],
+                    "mime_type": row[4],
+                    "file_size": row[5],
+                    "created_at": row[6]
+
+                })
+
+            return attachments_by_message
+
+    finally:
+
+        connection.close()
+
+
+
+# ثبت پیام و اطلاعات پیوست در یک تراکنش
+def save_message_with_attachment(
+    sender_id,
+    conversation_id,
+    content,
+    original_name,
+    stored_name,
+    mime_type,
+    file_size
+):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            # ثبت پیام
+            cursor.execute(
+                """
+                INSERT INTO messages
+                (
+                    sender_id,
+                    conversation_id,
+                    content,
+                    expires_at
+                )
+                VALUES (
+                    %s,
+                    %s,
+                    %s,
+                    DATE_ADD(NOW(), INTERVAL 24 HOUR)
+                )
+                """,
+                (sender_id, conversation_id, content)
+            )
+
+            message_id = cursor.lastrowid
+
+            # ثبت اطلاعات فایل
+            cursor.execute(
+                """
+                INSERT INTO message_attachments
+                (
+                    message_id,
+                    original_name,
+                    stored_name,
+                    mime_type,
+                    file_size
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (
+                    message_id,
+                    original_name,
+                    stored_name,
+                    mime_type,
+                    file_size
+                )
+            )
+
+            attachment_id = cursor.lastrowid
+
+        connection.commit()
+
+        return {
+            "message_id": message_id,
+            "attachment_id": attachment_id
+        }
+
+    except Exception:
+
+        connection.rollback()
+
+        raise
+
+    finally:
+
+        connection.close()
+
+
+
+# ==========================================
+# دریافت اطلاعات پیوست برای دانلود امن
+# ==========================================
+
+def get_attachment_for_download(attachment_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT
+                    a.id,
+                    a.original_name,
+                    a.stored_name,
+                    a.mime_type,
+                    a.file_size,
+                    m.conversation_id,
+                    (
+                        m.deleted_at IS NULL
+                        AND (
+                            m.expires_at IS NULL
+                            OR m.expires_at > NOW()
+                        )
+                    ) AS is_available
+
+                FROM message_attachments AS a
+
+                INNER JOIN messages AS m
+                    ON a.message_id = m.id
+
+                WHERE a.id = %s
+
+                LIMIT 1
+                """,
+                (attachment_id,)
+            )
+
+            row = cursor.fetchone()
+
+            if row is None:
+                return None
+
+            return {
+                "id": row[0],
+                "original_name": row[1],
+                "stored_name": row[2],
+                "mime_type": row[3],
+                "file_size": row[4],
+                "conversation_id": row[5],
+                "is_available": bool(row[6])
+            }
+
+    finally:
+        connection.close()
+
+
+
+
+# ==========================================
+# امکانات گفت‌وگوی گروهی
+# ==========================================
+
+def get_conversation_info(conversation_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT id, conversation_type, title
+                FROM conversations
+                WHERE id = %s
+                """,
+                (conversation_id,)
+            )
+
+            row = cursor.fetchone()
+
+            if row is None:
+                return None
+
+            return {
+                "conversation_id": row[0],
+                "conversation_type": row[1],
+                "title": row[2]
+            }
+
+    finally:
+
+        connection.close()
+
+
+def create_group_conversation(creator_id, title, member_ids):
+
+    member_ids = list(dict.fromkeys(
+        [creator_id] + list(member_ids)
+    ))
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            placeholders = ",".join(
+                ["%s"] * len(member_ids)
+            )
+
+            cursor.execute(
+                f"""
+                SELECT id
+                FROM users
+                WHERE id IN ({placeholders})
+                """,
+                tuple(member_ids)
+            )
+
+            existing_ids = {
+                row[0] for row in cursor.fetchall()
+            }
+
+            if existing_ids != set(member_ids):
+                raise ValueError(
+                    "یک یا چند کاربر در دیتابیس وجود ندارند."
+                )
+
+            cursor.execute(
+                """
+                INSERT INTO conversations (
+                    conversation_type,
+                    title
+                )
+                VALUES ('group', %s)
+                """,
+                (title,)
+            )
+
+            conversation_id = cursor.lastrowid
+
+            cursor.executemany(
+                """
+                INSERT INTO conversation_members (
+                    conversation_id,
+                    user_id
+                )
+                VALUES (%s, %s)
+                """,
+                [
+                    (conversation_id, member_id)
+                    for member_id in member_ids
+                ]
+            )
+
+        connection.commit()
+
+        return conversation_id
+
+    except Exception:
+
+        connection.rollback()
+        raise
+
+    finally:
+
+        connection.close()
+
+
+def add_group_members(conversation_id, actor_id, member_ids):
+
+    member_ids = list(dict.fromkeys(member_ids))
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT conversation_type
+                FROM conversations
+                WHERE id = %s
+                """,
+                (conversation_id,)
+            )
+
+            conversation = cursor.fetchone()
+
+            if (
+                conversation is None
+                or conversation[0] != "group"
+            ):
+                return False
+
+            # اولین عضو ثبت‌شده، سازنده گروه است.
+
+            cursor.execute(
+                """
+                SELECT user_id
+                FROM conversation_members
+                WHERE conversation_id = %s
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (conversation_id,)
+            )
+
+            creator = cursor.fetchone()
+
+            if (
+                creator is None
+                or creator[0] != actor_id
+            ):
+                return False
+
+            if not member_ids:
+                return True
+
+            placeholders = ",".join(
+                ["%s"] * len(member_ids)
+            )
+
+            cursor.execute(
+                f"""
+                SELECT id
+                FROM users
+                WHERE id IN ({placeholders})
+                """,
+                tuple(member_ids)
+            )
+
+            existing_ids = {
+                row[0] for row in cursor.fetchall()
+            }
+
+            if existing_ids != set(member_ids):
+                raise ValueError(
+                    "یک یا چند کاربر در دیتابیس وجود ندارند."
+                )
+
+            cursor.execute(
+                """
+                SELECT user_id
+                FROM conversation_members
+                WHERE conversation_id = %s
+                """,
+                (conversation_id,)
+            )
+
+            current_members = {
+                row[0] for row in cursor.fetchall()
+            }
+
+            new_members = [
+                member_id
+                for member_id in member_ids
+                if member_id not in current_members
+            ]
+
+            if new_members:
+
+                cursor.executemany(
+                    """
+                    INSERT INTO conversation_members (
+                        conversation_id,
+                        user_id
+                    )
+                    VALUES (%s, %s)
+                    """,
+                    [
+                        (conversation_id, member_id)
+                        for member_id in new_members
+                    ]
+                )
+
+        connection.commit()
+
+        return True
+
+    except Exception:
+
+        connection.rollback()
+        raise
 
     finally:
 

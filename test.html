@@ -276,6 +276,37 @@
 
             </div>
 
+            <div class="send-area">
+                <input
+                    type="file"
+                    id="attachment-file"
+                    accept=".jpg,.jpeg,.png,.webp,.pdf,.txt"
+                >
+                <button type="button" onclick="uploadAttachment()">
+                    ارسال فایل
+                </button>
+            </div>
+
+
+            <!-- کنترل‌های گفت‌وگوی گروهی -->
+
+            <div class="send-area">
+
+                <button type="button" onclick="createGroup()">
+                    ساخت گروه
+                </button>
+
+                <button type="button" onclick="openGroup()">
+                    بازکردن گروه
+                </button>
+
+                <button type="button" onclick="addGroupMember()">
+                    افزودن عضو
+                </button>
+
+            </div>
+
+
         </div>
 
         <!-- بخش جست‌وجوی پیام‌ها -->
@@ -342,6 +373,8 @@
         // شناسه گفت‌وگوی فعال
 
         let currentConversationId = null;
+
+        let currentConversationType = "private";
 
 
         // شناسه پیام‌های دریافت‌شده
@@ -456,7 +489,13 @@
 
             content.className = "message-content";
 
-            content.textContent = message.content || "";
+            const attachments = Array.isArray(message.attachments)
+                ? message.attachments
+                : [];
+
+            content.textContent = attachments.length
+                ? "پیام دارای پیوست است."
+                : (message.content || "");
 
 
             // زمان ارسال پیام
@@ -525,6 +564,28 @@
             div.appendChild(title);
 
             div.appendChild(content);
+
+            attachments.forEach(function(attachment) {
+
+                if (!attachment.id) return;
+
+                const link = document.createElement("a");
+
+                link.href =
+                    API_URL + "/attachments/" +
+                    encodeURIComponent(attachment.id);
+
+                link.textContent =
+                    "دانلود فایل: " +
+                    (attachment.original_name || "پیوست");
+
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                link.style.display = "block";
+
+                div.appendChild(link);
+
+            });
 
             div.appendChild(time);
 
@@ -1378,6 +1439,14 @@
 
                     else if (data.type === "message_history") {
 
+                        if (data.is_selected) {
+
+                            document.getElementById("messages").replaceChildren();
+
+                        }
+
+                        currentConversationType = data.conversation_type || "private";
+
                         // ذخیره شناسه گفت‌وگوی فعال
 
                         currentConversationId = data.conversation_id;
@@ -1542,6 +1611,12 @@
 
                     else if (data.type === "message_sent") {
 
+                        if (data.conversation_id) {
+                            currentConversationId = data.conversation_id;
+                        }
+
+                        currentConversationType = data.conversation_type || "private";
+
                         displayMessage(data);
 
                     }
@@ -1550,6 +1625,12 @@
                     // دریافت پیام جدید
 
                     else if (data.type === "new_message") {
+
+                        if (data.conversation_id) {
+                            currentConversationId = data.conversation_id;
+                        }
+
+                        currentConversationType = data.conversation_type || "private";
 
                         // اگر فرستنده همان فرد تایپ‌کننده است، نشانگر پاک شود
 
@@ -1704,94 +1785,303 @@
 
         // ارسال پیام خصوصی
 
-        function sendMessage() {
 
-            // دریافت نام گیرنده
+        // ساخت گروه جدید
+
+        async function createGroup() {
+
+            const title = prompt("نام گروه را وارد کنید:");
+
+            if (!title || !title.trim()) {
+                return;
+            }
+
+            const usernamesText = prompt(
+                "نام کاربری اعضا را با کاما جدا کنید: "
+                + "(خودتان به‌صورت خودکار اضافه می‌شوید)"
+            );
+
+            if (usernamesText === null) {
+                return;
+            }
+
+            const usernames = usernamesText
+                .split(",")
+                .map(name => name.trim())
+                .filter(Boolean);
+
+            try {
+
+                const response = await fetch(
+                    API_URL + "/groups",
+                    {
+                        method: "POST",
+                        credentials: "include",
+                        headers: {
+                            "Content-Type": "application/json"
+                        },
+                        body: JSON.stringify({
+                            title: title.trim(),
+                            usernames: usernames
+                        })
+                    }
+                );
+
+                const result = await response.json();
+
+                if (!response.ok) {
+                    alert(result.detail || "ساخت گروه ناموفق بود.");
+                    return;
+                }
+
+                currentConversationId = result.conversation_id;
+                currentConversationType = "group";
+
+                alert(
+                    "گروه ساخته شد. شناسه گروه: "
+                    + result.conversation_id
+                );
+
+                openConversationById(result.conversation_id);
+
+            } catch (error) {
+
+                console.error(error);
+                alert("ارتباط با سرور برقرار نشد.");
+
+            }
+
+        }
+
+
+        // بازکردن گروه با شناسه
+
+        function openGroup() {
+
+            const value = prompt("شناسه گروه را وارد کنید:");
+
+            if (value === null) {
+                return;
+            }
+
+            const conversationId = Number(value);
+
+            if (
+                !Number.isInteger(conversationId)
+                || conversationId <= 0
+            ) {
+                alert("شناسه گروه معتبر نیست.");
+                return;
+            }
+
+            openConversationById(conversationId);
+
+        }
+
+
+        // درخواست بازکردن یک گفت‌وگو از سرور
+
+        function openConversationById(conversationId) {
+
+            if (
+                !socket
+                || socket.readyState !== WebSocket.OPEN
+            ) {
+                alert("ابتدا اتصال پیام‌رسان را برقرار کنید.");
+                return;
+            }
+
+            socket.send(JSON.stringify({
+                type: "open_conversation",
+                conversation_id: conversationId
+            }));
+
+        }
+
+
+        // افزودن عضو به گروه
+
+        async function addGroupMember() {
+
+            if (
+                !currentConversationId
+                || currentConversationType !== "group"
+            ) {
+                alert("ابتدا یک گروه را باز کنید.");
+                return;
+            }
+
+            const username = prompt(
+                "نام کاربری عضو جدید را وارد کنید:"
+            );
+
+            if (!username || !username.trim()) {
+                return;
+            }
+
+            try {
+
+                const response = await fetch(
+                    API_URL
+                    + "/groups/"
+                    + currentConversationId
+                    + "/members",
+                    {
+                        method: "POST",
+                        credentials: "include",
+                        headers: {
+                            "Content-Type": "application/json"
+                        },
+                        body: JSON.stringify({
+                            usernames: [username.trim()]
+                        })
+                    }
+                );
+
+                const result = await response.json();
+
+                if (!response.ok) {
+                    alert(result.detail || "افزودن عضو ناموفق بود.");
+                    return;
+                }
+
+                alert(result.message);
+
+            } catch (error) {
+
+                console.error(error);
+                alert("ارتباط با سرور برقرار نشد.");
+
+            }
+
+        }
+
+
+        // ارسال پیام خصوصی یا گروهی
+
+        function sendMessage() {
 
             const target =
                 document.getElementById("target").value.trim();
 
-
-            // دریافت فیلد متن پیام
-
             const input =
                 document.getElementById("message");
 
-
-            // دریافت متن پیام
-
             const message = input.value.trim();
 
-
-            // بررسی خالی نبودن نام گیرنده و پیام
-
-            if (!target || !message) {
-
-                alert("نام گیرنده و متن پیام را وارد کنید");
-
+            if (!message) {
+                alert("متن پیام را وارد کنید.");
                 return;
-
             }
-
-
-            // بررسی وضعیت اتصال WebSocket
 
             if (
-                !socket ||
-                socket.readyState !== WebSocket.OPEN
+                !socket
+                || socket.readyState !== WebSocket.OPEN
             ) {
-
-                alert(
-                    "اتصال به پیام‌رسان برقرار نیست. دوباره متصل شوید."
-                );
-
+                alert("اتصال به پیام‌رسان برقرار نیست.");
                 return;
-
             }
 
+            let data;
 
-            // آماده‌سازی اطلاعات پیام
+            if (currentConversationType === "group") {
 
-            const data = {
+                if (!currentConversationId) {
+                    alert("ابتدا یک گروه را باز کنید.");
+                    return;
+                }
 
-                target: target,
+                data = {
+                    type: "group_message",
+                    conversation_id: currentConversationId,
+                    message: message
+                };
 
-                message: message
+            } else {
 
-            };
+                if (!target) {
+                    alert("نام کاربری گیرنده را وارد کنید.");
+                    return;
+                }
 
+                data = {
+                    target: target,
+                    message: message
+                };
 
-            // تلاش برای ارسال پیام
+            }
 
             try {
 
-                // توقف وضعیت تایپ پیش از ارسال پیام
-
                 stopTyping();
-
-
-                // ارسال پیام
 
                 socket.send(JSON.stringify(data));
 
-
-                // پاک کردن فیلد پیام پس از ارسال موفق
-
                 input.value = "";
+
+            } catch (error) {
+
+                console.error("خطا در ارسال پیام:", error);
+                alert("ارسال پیام با خطا مواجه شد.");
 
             }
 
+        }
 
-            // مدیریت خطای احتمالی هنگام ارسال
 
-            catch (error) {
+        // آپلود فایل در گفت‌وگوی فعال
 
-                console.error(
-                    "خطا در ارسال پیام:",
-                    error
+        async function uploadAttachment() {
+
+            const fileInput =
+                document.getElementById("attachment-file");
+
+            const file = fileInput.files[0];
+
+            if (!file) {
+                alert("ابتدا یک فایل انتخاب کنید.");
+                return;
+            }
+
+            if (!currentConversationId) {
+                alert("ابتدا یک گفت‌وگو را فعال کنید.");
+                return;
+            }
+
+            if (file.size === 0 || file.size > 10 * 1024 * 1024) {
+                alert("حجم فایل باید بین صفر تا ۱۰ مگابایت باشد.");
+                return;
+            }
+
+            const formData = new FormData();
+            formData.append("upload", file);
+
+            try {
+
+                const response = await fetch(
+                    API_URL + "/upload/" +
+                    encodeURIComponent(currentConversationId),
+                    {
+                        method: "POST",
+                        credentials: "include",
+                        body: formData
+                    }
                 );
 
-                alert("ارسال پیام با خطا مواجه شد");
+                const data = await response.json();
+
+                if (!response.ok) {
+                    alert(data.detail || "آپلود فایل ناموفق بود.");
+                    return;
+                }
+
+                fileInput.value = "";
+                alert(data.message || "فایل ارسال شد.");
+
+            } catch (error) {
+
+                console.error("خطا در آپلود فایل:", error);
+                alert("ارتباط با سرور برقرار نشد.");
 
             }
 
