@@ -57,7 +57,13 @@ from database import (
     get_attachment_for_download,
     get_conversation_info,
     create_group_conversation,
-    add_group_members
+    add_group_members,
+    create_notification,
+    get_unread_notification_count,
+    get_user_notifications,
+    mark_notification_read,
+    mark_all_notifications_read,
+    mark_notifications_read_by_message
 )
 
 
@@ -508,6 +514,154 @@ async def get_current_user(request: Request):
         "user_id": user["id"],
         "username": user["username"],
         "full_name": user["full_name"]
+    }
+
+
+# ==========================================
+# APIهای مدیریت اعلان‌ها
+# ==========================================
+
+async def get_authenticated_notification_user(request: Request):
+
+    user_id = request.session.get("user_id")
+    username = request.session.get("username")
+
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or not isinstance(username, str)
+        or not username
+    ):
+
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="نشست کاربری معتبر نیست."
+        )
+
+    user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if user is None or user["id"] != user_id:
+
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="حساب کاربری معتبر نیست."
+        )
+
+    return user
+
+
+@app.get("/notifications")
+async def list_notifications(
+    request: Request,
+    limit: int = 50,
+    offset: int = 0,
+    unread_only: bool = False
+):
+
+    user = await get_authenticated_notification_user(request)
+
+    limit = max(1, min(limit, 100))
+    offset = max(0, offset)
+
+    notifications = await asyncio.to_thread(
+        get_user_notifications,
+        user["id"],
+        limit,
+        offset,
+        unread_only
+    )
+
+    unread_count = await asyncio.to_thread(
+        get_unread_notification_count,
+        user["id"]
+    )
+
+    return {
+        "notifications": notifications,
+        "unread_count": unread_count,
+        "limit": limit,
+        "offset": offset
+    }
+
+
+@app.post("/notifications/read-all")
+async def read_all_notifications(request: Request):
+
+    user = await get_authenticated_notification_user(request)
+
+    marked_count = await asyncio.to_thread(
+        mark_all_notifications_read,
+        user["id"]
+    )
+
+    unread_count = await asyncio.to_thread(
+        get_unread_notification_count,
+        user["id"]
+    )
+
+    await send_to_user(
+        user["username"],
+        {
+            "type": "notifications_read_all",
+            "marked_count": marked_count,
+            "unread_count": unread_count
+        }
+    )
+
+    return {
+        "success": True,
+        "marked_count": marked_count,
+        "unread_count": unread_count
+    }
+
+
+@app.post("/notifications/{notification_id}/read")
+async def read_one_notification(
+    notification_id: int,
+    request: Request
+):
+
+    user = await get_authenticated_notification_user(request)
+
+    if notification_id <= 0:
+
+        raise HTTPException(
+            status_code=400,
+            detail="شناسه اعلان معتبر نیست."
+        )
+
+    marked = await asyncio.to_thread(
+        mark_notification_read,
+        notification_id,
+        user["id"]
+    )
+
+    unread_count = await asyncio.to_thread(
+        get_unread_notification_count,
+        user["id"]
+    )
+
+    await send_to_user(
+        user["username"],
+        {
+            "type": "notification_read",
+            "notification_id": notification_id,
+            "marked_count": 1 if marked else 0,
+            "unread_count": unread_count
+        }
+    )
+
+    return {
+        "success": True,
+        "marked_read": marked,
+        "unread_count": unread_count
     }
 
 
@@ -977,6 +1131,20 @@ async def upload_attachment(
                     message_data
                 )
 
+                # ثبت و ارسال اعلان فایل پیوست
+
+                await create_and_send_notification(
+                    member["username"],
+                    member["user_id"],
+                    user_id,
+                    conversation_id,
+                    message_id,
+                    "attachment",
+                    f"فایل پیوست: {original_name}",
+                    username,
+                    user["full_name"]
+                )
+
         return {
             "success": True,
             "message_id": message_id,
@@ -1204,6 +1372,100 @@ async def send_to_user(username, data, exclude_websocket=None):
 
     return successful_sends
 
+
+
+# ==========================================
+# ارسال اعلان ذخیره‌شده به کاربر
+# ==========================================
+
+async def create_and_send_notification(
+    recipient_username,
+    recipient_id,
+    sender_id,
+    conversation_id,
+    message_id,
+    notification_type,
+    message_preview,
+    sender_username,
+    sender_full_name
+):
+
+    try:
+
+        # ثبت اعلان در دیتابیس
+
+        notification_id = await asyncio.to_thread(
+            create_notification,
+            recipient_id,
+            sender_id,
+            conversation_id,
+            message_id,
+            notification_type,
+            message_preview
+        )
+
+        # دریافت تعداد اعلان‌های خوانده‌نشده
+
+        unread_count = await asyncio.to_thread(
+            get_unread_notification_count,
+            recipient_id
+        )
+
+        # آماده‌سازی رویداد اعلان
+
+        notification_data = {
+
+            "type": "new_notification",
+
+            "notification_id": notification_id,
+
+            "sender_id": sender_id,
+
+            "sender_username": sender_username,
+
+            "sender_full_name": sender_full_name,
+
+            "conversation_id": conversation_id,
+
+            "message_id": message_id,
+
+            "notification_type": notification_type,
+
+            "message_preview": str(message_preview)[:255],
+
+            "created_at": datetime.now().isoformat(),
+
+            "unread_count": unread_count
+
+        }
+
+        # ارسال به تمام اتصال‌های فعال گیرنده
+
+        successful_sends = await send_to_user(
+            recipient_username,
+            notification_data
+        )
+
+        print(
+            f"اعلان {notification_id} برای "
+            f"{recipient_username} ثبت شد. "
+            f"تعداد اعلان‌های خوانده‌نشده: {unread_count} "
+            f"تعداد ارسال موفق: {successful_sends}"
+        )
+
+        return notification_id
+
+    except Exception as error:
+
+        # خطای اعلان نباید مانع ارسال پیام اصلی شود
+
+        print(
+            f"خطا در ایجاد یا ارسال اعلان برای "
+            f"{recipient_username}:",
+            error
+        )
+
+        return None
 
 
 # ==========================================
@@ -1683,6 +1945,40 @@ async def handle_read_confirmation(
         if not is_read:
 
             return None
+
+        # خوانده‌شده کردن اعلان مرتبط با پیام
+
+        try:
+
+            marked_notifications = await asyncio.to_thread(
+                mark_notifications_read_by_message,
+                message_id,
+                user_id
+            )
+
+            unread_count = await asyncio.to_thread(
+                get_unread_notification_count,
+                user_id
+            )
+
+            # اطلاع‌رسانی به تمام اتصال‌های کاربر خواننده
+
+            await send_to_user(
+                username,
+                {
+                    "type": "notification_read",
+                    "message_id": message_id,
+                    "marked_count": marked_notifications,
+                    "unread_count": unread_count
+                }
+            )
+
+        except Exception as notification_error:
+
+            print(
+                f"خطا در به‌روزرسانی اعلان پیام "
+                f"{message_id}: {notification_error}"
+            )
 
         # دریافت اطلاعات واقعی فرستنده
 
@@ -2224,6 +2520,75 @@ async def websocket_endpoint(websocket: WebSocket):
             username
         )
 
+        # ارسال تاریخچه اعلان‌های ذخیره‌شده کاربر
+
+        try:
+
+            notifications = await asyncio.to_thread(
+                get_user_notifications,
+                user_id,
+                50,
+                0,
+                False
+            )
+
+            unread_count = await asyncio.to_thread(
+                get_unread_notification_count,
+                user_id
+            )
+
+            notifications_data = []
+
+            for notification in notifications:
+
+                notifications_data.append({
+
+                    **notification,
+
+                    "created_at": (
+                        notification["created_at"].isoformat()
+                        if notification.get("created_at")
+                        else None
+                    ),
+
+                    "read_at": (
+                        notification["read_at"].isoformat()
+                        if notification.get("read_at")
+                        else None
+                    )
+
+                })
+
+            notification_history = {
+
+                "type": "notification_history",
+
+                "notifications": notifications_data,
+
+                "unread_count": unread_count
+
+            }
+
+            await websocket.send_text(
+                json.dumps(
+                    notification_history,
+                    ensure_ascii=False
+                )
+            )
+
+            print(
+                f"تاریخچه اعلان‌های {username} ارسال شد. "
+                f"تعداد اعلان‌ها: {len(notifications_data)} "
+                f"تعداد خوانده‌نشده: {unread_count}"
+            )
+
+        except Exception as notification_error:
+
+            print(
+                f"خطا در ارسال تاریخچه اعلان‌های {username}:",
+                notification_error
+            )
+
         # حلقه دریافت پیام‌ها
 
         while True:
@@ -2641,6 +3006,20 @@ async def websocket_endpoint(websocket: WebSocket):
                         group_message_data
                     )
 
+                    # ثبت و ارسال اعلان پیام گروهی
+
+                    await create_and_send_notification(
+                        member["username"],
+                        member["user_id"],
+                        user_id,
+                        conversation_id,
+                        message_id,
+                        "group_message",
+                        message_text,
+                        username,
+                        user["full_name"]
+                    )
+
                 print(
                     f"پیام گروهی {message_id} "
                     f"در گروه {conversation_id} ذخیره شد."
@@ -2845,6 +3224,20 @@ async def websocket_endpoint(websocket: WebSocket):
             successful_sends = await send_to_user(
                 target_username,
                 message_data
+            )
+
+            # ثبت و ارسال اعلان پیام خصوصی
+
+            await create_and_send_notification(
+                target_username,
+                target_id,
+                sender_id,
+                conversation_id,
+                message_id,
+                "private_message",
+                message_text,
+                username,
+                user["full_name"]
             )
 
             if successful_sends > 0:
