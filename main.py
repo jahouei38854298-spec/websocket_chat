@@ -2,6 +2,7 @@
 import json
 import asyncio
 import os
+import time
 import uuid
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from fastapi import (
 )
 
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from pydantic import BaseModel, Field
 
@@ -68,10 +69,72 @@ load_dotenv()
 
 SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY")
 
-if not SESSION_SECRET_KEY:
+if not SESSION_SECRET_KEY or len(SESSION_SECRET_KEY) < 32:
     raise RuntimeError(
-        "SESSION_SECRET_KEY is not configured"
+        "SESSION_SECRET_KEY must contain at least 32 characters"
     )
+
+FRONTEND_ORIGIN = os.getenv(
+    "FRONTEND_ORIGIN",
+    "http://127.0.0.1:5500"
+).rstrip("/")
+
+COOKIE_SECURE = (
+    os.getenv("COOKIE_SECURE", "false").lower() == "true"
+)
+
+# محدودکننده درخواست‌ها در حافظه
+RATE_LIMIT_BUCKETS = {}
+
+
+def check_rate_limit(key, limit, window_seconds):
+
+    now = time.monotonic()
+
+    timestamps = [
+        timestamp
+        for timestamp in RATE_LIMIT_BUCKETS.get(key, [])
+        if now - timestamp < window_seconds
+    ]
+
+    if len(timestamps) >= limit:
+
+        RATE_LIMIT_BUCKETS[key] = timestamps
+
+        return True
+
+    timestamps.append(now)
+
+    RATE_LIMIT_BUCKETS[key] = timestamps
+
+    # پاک‌سازی دوره‌ای کلیدهای قدیمی
+    if len(RATE_LIMIT_BUCKETS) > 10000:
+
+        for bucket_key, bucket_values in list(
+            RATE_LIMIT_BUCKETS.items()
+        ):
+
+            recent_values = [
+                timestamp
+                for timestamp in bucket_values
+                if now - timestamp < 3600
+            ]
+
+            if recent_values:
+                RATE_LIMIT_BUCKETS[bucket_key] = recent_values
+            else:
+                RATE_LIMIT_BUCKETS.pop(bucket_key, None)
+
+    return False
+
+
+def get_client_ip(request):
+
+    if request.client is None:
+        return "unknown"
+
+    return request.client.host
+
 
 
 # ==========================================
@@ -169,7 +232,7 @@ app.add_middleware(
     CORSMiddleware,
 
     allow_origins=[
-        "http://127.0.0.1:5500"
+        FRONTEND_ORIGIN
     ],
 
     allow_credentials=True,
@@ -195,11 +258,44 @@ app.add_middleware(
 
     same_site="lax",
 
-    https_only=False
+    https_only=COOKIE_SECURE
 )
 
 
 # ==========================================
+# ==========================================
+# کنترل Origin درخواست‌های HTTP
+# ==========================================
+
+@app.middleware("http")
+async def validate_request_origin(request: Request, call_next):
+
+    unsafe_methods = {
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE"
+    }
+
+    if request.method in unsafe_methods:
+
+        origin = request.headers.get("origin")
+
+        if (
+            origin
+            and origin.rstrip("/") != FRONTEND_ORIGIN
+        ):
+
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "Origin درخواست مجاز نیست."
+                }
+            )
+
+    return await call_next(request)
+
+
 # 7. مدل اطلاعات ثبت‌نام
 # ==========================================
 
@@ -243,7 +339,23 @@ class LoginData(BaseModel):
 # ==========================================
 
 @app.post("/register")
-async def register(data: RegisterData):
+async def register(
+    data: RegisterData,
+    request: Request
+):
+
+    client_ip = get_client_ip(request)
+
+    if check_rate_limit(
+        f"register:{client_ip}",
+        5,
+        3600
+    ):
+
+        raise HTTPException(
+            status_code=429,
+            detail="تعداد درخواست‌های ثبت‌نام بیش از حد مجاز است."
+        )
 
     username = data.username.strip()
 
@@ -296,6 +408,19 @@ async def login(
     request: Request
 ):
 
+    client_ip = get_client_ip(request)
+
+    if check_rate_limit(
+        f"login:{client_ip}",
+        10,
+        300
+    ):
+
+        raise HTTPException(
+            status_code=429,
+            detail="تعداد تلاش‌های ورود بیش از حد مجاز است."
+        )
+
     username = data.username.strip()
 
     user = await asyncio.to_thread(
@@ -346,18 +471,43 @@ async def login(
 async def get_current_user(request: Request):
 
     user_id = request.session.get("user_id")
+    username = request.session.get("username")
 
-    if user_id is None:
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or not isinstance(username, str)
+        or not username
+    ):
+
+        request.session.clear()
 
         raise HTTPException(
             status_code=401,
-            detail="ابتدا وارد حساب کاربری شوید."
+            detail="نشست کاربری معتبر نیست."
         )
 
+    user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if user is None or user["id"] != user_id:
+
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="حساب کاربری معتبر نیست."
+        )
+
+    request.session["username"] = user["username"]
+    request.session["full_name"] = user["full_name"]
+
     return {
-        "user_id": user_id,
-        "username": request.session.get("username"),
-        "full_name": request.session.get("full_name")
+        "user_id": user["id"],
+        "username": user["username"],
+        "full_name": user["full_name"]
     }
 
 
@@ -1618,7 +1768,7 @@ async def handle_message_edit(
 
     new_content = new_content.strip()
 
-    if not new_content:
+    if not new_content or len(new_content) > 5000:
 
         return None
 
@@ -1987,6 +2137,19 @@ async def handle_message_search(
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
 
+    origin = websocket.headers.get("origin")
+
+    if (
+        origin
+        and origin.rstrip("/") != FRONTEND_ORIGIN
+    ):
+
+        await websocket.close(
+            code=1008
+        )
+
+        return
+
     # دریافت اطلاعات نشست
 
     session = websocket.scope.get(
@@ -2066,6 +2229,34 @@ async def websocket_endpoint(websocket: WebSocket):
         while True:
 
             message = await websocket.receive_text()
+
+            # محدودیت حجم پیام دریافتی
+            if len(message.encode("utf-8")) > 65536:
+
+                await websocket.close(
+                    code=1009
+                )
+
+                break
+
+            # محدودیت تعداد پیام‌ها
+            client_ip = (
+                websocket.client.host
+                if websocket.client
+                else "unknown"
+            )
+
+            if check_rate_limit(
+                f"websocket:{username}:{client_ip}",
+                120,
+                10
+            ):
+
+                await websocket.close(
+                    code=1008
+                )
+
+                break
 
             # تبدیل JSON
 
@@ -2486,6 +2677,14 @@ async def websocket_endpoint(websocket: WebSocket):
             target_username = target_username.strip()
 
             message_text = message_text.strip()
+
+            if len(message_text) > 5000:
+
+                await websocket.send_text(
+                    "حداکثر طول پیام ۵۰۰۰ کاراکتر است."
+                )
+
+                continue
 
             # بررسی خالی نبودن اطلاعات
 
