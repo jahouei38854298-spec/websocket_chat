@@ -2520,6 +2520,17 @@ async def handle_delivery_confirmation(
 
         expires_at = message_info["expires_at"]
 
+        # جلوگیری از رسید برای پیام حذف‌شده
+
+        if message_info.get("deleted_at") is not None:
+
+            print(
+                f"پیام {message_id} حذف شده است؛ "
+                "رسید تحویل ثبت نمی‌شود."
+            )
+
+            return None
+
         # دریافت شناسه کاربری تأییدکننده
 
         recipient_id = await asyncio.to_thread(
@@ -2642,6 +2653,30 @@ async def handle_read_confirmation(
         return None
 
     try:
+
+        # بررسی وجود پیام و حذف‌نشدن آن
+
+        message_info = await asyncio.to_thread(
+            get_message_sender_info,
+            message_id
+        )
+
+        if message_info is None:
+
+            return None
+
+        if message_info.get("deleted_at") is not None:
+
+            print(
+                f"پیام {message_id} حذف شده است؛ "
+                "رسید خواندن ثبت نمی‌شود."
+            )
+
+            return None
+
+        if message_info["expires_at"] <= datetime.now():
+
+            return None
 
         # ثبت زمان خواندن در دیتابیس
 

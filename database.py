@@ -1114,7 +1114,23 @@ def mark_message_delivered(message_id, user_id):
                     user_id,
                     delivered_at
                 )
-                VALUES (%s, %s, NOW())
+
+                SELECT
+                    m.id,
+                    %s,
+                    NOW()
+
+                FROM messages AS m
+
+                JOIN conversation_members AS cm
+                    ON m.conversation_id = cm.conversation_id
+
+                WHERE
+                    m.id = %s
+                    AND cm.user_id = %s
+                    AND m.sender_id != %s
+                    AND m.deleted_at IS NULL
+                    AND m.expires_at > NOW()
 
                 ON DUPLICATE KEY UPDATE
                     delivered_at = COALESCE(
@@ -1122,7 +1138,12 @@ def mark_message_delivered(message_id, user_id):
                         NOW()
                     )
                 """,
-                (message_id, user_id)
+                (
+                    user_id,
+                    message_id,
+                    user_id,
+                    user_id
+                )
             )
 
         connection.commit()
@@ -1168,6 +1189,7 @@ def mark_message_read(message_id, user_id):
                     m.id = %s
                     AND cm.user_id = %s
                     AND m.sender_id != %s
+                    AND m.deleted_at IS NULL
                     AND m.expires_at > NOW()
 
                 ON DUPLICATE KEY UPDATE
@@ -1218,7 +1240,8 @@ def get_message_sender_info(message_id):
                     m.sender_id,
                     u.username,
                     m.conversation_id,
-                    m.expires_at
+                    m.expires_at,
+                    m.deleted_at
 
                 FROM messages AS m
 
@@ -1239,7 +1262,8 @@ def get_message_sender_info(message_id):
                 "sender_id": result[0],
                 "username": result[1],
                 "conversation_id": result[2],
-                "expires_at": result[3]
+                "expires_at": result[3],
+                "deleted_at": result[4]
             }
 
     finally:
