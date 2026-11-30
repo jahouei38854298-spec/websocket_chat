@@ -329,20 +329,64 @@ def get_private_conversation(user1_id, user2_id):
 # پیدا کردن یا ساخت گفت‌وگوی خصوصی بین دو کاربر
 def get_or_create_private_conversation(user1_id, user2_id):
 
-    # ابتدا بررسی می‌کنیم آیا گفت‌وگو از قبل وجود دارد
-    conversation_id = get_private_conversation(user1_id, user2_id)
+    if user1_id == user2_id:
+        raise ValueError("Private conversation requires two different users.")
 
-    if conversation_id is not None:
-        return conversation_id
+    # ترتیب ثابت شناسه‌ها برای جلوگیری از Deadlock
+    user_ids = sorted((user1_id, user2_id))
 
-    # اتصال به پایگاه داده
     connection = get_connection()
 
     try:
 
         with connection.cursor() as cursor:
 
-            # ساخت گفت‌وگوی خصوصی جدید
+            # قفل کردن ردیف‌های هر دو کاربر
+            cursor.execute(
+                """
+                SELECT id
+                FROM users
+                WHERE id IN (%s, %s)
+                ORDER BY id
+                FOR UPDATE
+                """,
+                tuple(user_ids)
+            )
+
+            locked_users = cursor.fetchall()
+
+            if len(locked_users) != 2:
+                raise ValueError("One or both users do not exist.")
+
+            # بررسی وجود گفت‌وگوی خصوصی پس از گرفتن قفل‌ها
+            cursor.execute(
+                """
+                SELECT c.id
+                FROM conversations AS c
+
+                JOIN conversation_members AS cm1
+                    ON c.id = cm1.conversation_id
+
+                JOIN conversation_members AS cm2
+                    ON c.id = cm2.conversation_id
+
+                WHERE c.conversation_type = 'private'
+                  AND cm1.user_id = %s
+                  AND cm2.user_id = %s
+
+                LIMIT 1
+                """,
+                (user_ids[0], user_ids[1])
+            )
+
+            result = cursor.fetchone()
+
+            if result is not None:
+
+                connection.commit()
+                return result[0]
+
+            # ساخت گفت‌وگوی خصوصی
             cursor.execute(
                 """
                 INSERT INTO conversations (conversation_type)
@@ -350,10 +394,9 @@ def get_or_create_private_conversation(user1_id, user2_id):
                 """
             )
 
-            # دریافت شناسه گفت‌وگوی ساخته‌شده
             conversation_id = cursor.lastrowid
 
-            # اضافه کردن هر دو کاربر به گفت‌وگو
+            # افزودن هر دو کاربر به گفت‌وگو
             cursor.execute(
                 """
                 INSERT INTO conversation_members
@@ -364,30 +407,24 @@ def get_or_create_private_conversation(user1_id, user2_id):
                 """,
                 (
                     conversation_id,
-                    user1_id,
+                    user_ids[0],
                     conversation_id,
-                    user2_id
+                    user_ids[1]
                 )
             )
 
-            # ثبت تغییرات در پایگاه داده
             connection.commit()
 
             return conversation_id
 
     except Exception:
 
-        # در صورت خطا، تغییرات ثبت‌نشده لغو می‌شوند
         connection.rollback()
         raise
 
     finally:
 
         connection.close()
-
-
-
-# بررسی عضویت کاربر در یک گفت‌وگو
 def is_conversation_member(user_id, conversation_id):
 
     connection = get_connection()
