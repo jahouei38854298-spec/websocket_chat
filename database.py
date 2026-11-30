@@ -1998,3 +1998,316 @@ def mark_notifications_read_by_message(message_id, user_id):
     finally:
 
         connection.close()
+
+
+# ==========================================
+# 28.2 - Message Reactions
+# ==========================================
+
+# واکنش‌های مجاز پیام‌ها
+ALLOWED_MESSAGE_REACTIONS = {
+    "👍",
+    "❤️",
+    "😂",
+    "😮",
+    "😢",
+    "🙏"
+}
+
+
+# دریافت واکنش‌های یک یا چند پیام
+def get_message_reactions(message_ids):
+
+    if not isinstance(message_ids, (list, tuple, set)):
+        raise ValueError("فهرست شناسه پیام‌ها معتبر نیست.")
+
+    valid_ids = list(dict.fromkeys(message_ids))
+
+    if not valid_ids:
+        return {}
+
+    for message_id in valid_ids:
+        if (
+            not isinstance(message_id, int)
+            or isinstance(message_id, bool)
+            or message_id <= 0
+        ):
+            raise ValueError("شناسه پیام معتبر نیست.")
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+
+            placeholders = ", ".join(
+                ["%s"] * len(valid_ids)
+            )
+
+            cursor.execute(
+                f"""
+                SELECT
+                    mr.message_id,
+                    mr.user_id,
+                    mr.reaction,
+                    mr.created_at,
+                    users.username,
+                    users.full_name
+                FROM message_reactions AS mr
+
+                JOIN users
+                    ON users.id = mr.user_id
+
+                JOIN messages
+                    ON messages.id = mr.message_id
+
+                WHERE mr.message_id IN ({placeholders})
+                  AND messages.deleted_at IS NULL
+                  AND messages.expires_at > NOW()
+
+                ORDER BY mr.created_at ASC
+                """,
+                tuple(valid_ids)
+            )
+
+            results = cursor.fetchall()
+
+            reactions_by_message = {
+                message_id: []
+                for message_id in valid_ids
+            }
+
+            for row in results:
+
+                reactions_by_message[row[0]].append({
+                    "user_id": row[1],
+                    "reaction": row[2],
+                    "created_at": (
+                        row[3].isoformat()
+                        if row[3]
+                        else None
+                    ),
+                    "username": row[4],
+                    "full_name": row[5]
+                })
+
+            return reactions_by_message
+
+    finally:
+        connection.close()
+
+
+# ثبت، جایگزینی یا لغو واکنش کاربر
+def set_message_reaction(message_id, user_id, reaction):
+
+    if (
+        not isinstance(message_id, int)
+        or isinstance(message_id, bool)
+        or message_id <= 0
+    ):
+        raise ValueError("شناسه پیام معتبر نیست.")
+
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or user_id <= 0
+    ):
+        raise ValueError("شناسه کاربر معتبر نیست.")
+
+    if (
+        not isinstance(reaction, str)
+        or reaction not in ALLOWED_MESSAGE_REACTIONS
+    ):
+        raise ValueError("نوع واکنش مجاز نیست.")
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+
+            # بررسی پیام و عضویت کاربر
+            # قفل پیام برای جلوگیری از تغییرات هم‌زمان
+            cursor.execute(
+                """
+                SELECT messages.id, messages.conversation_id
+                FROM messages
+
+                JOIN conversation_members
+                    ON conversation_members.conversation_id =
+                       messages.conversation_id
+
+                WHERE messages.id = %s
+                  AND conversation_members.user_id = %s
+                  AND messages.deleted_at IS NULL
+                  AND messages.expires_at > NOW()
+
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (message_id, user_id)
+            )
+
+            message_row = cursor.fetchone()
+
+            if message_row is None:
+                raise ValueError(
+                    "پیام پیدا نشد، منقضی شده یا شما عضو گفت‌وگو نیستید."
+                )
+
+            conversation_id = message_row[1]
+
+            # بررسی واکنش قبلی کاربر
+            cursor.execute(
+                """
+                SELECT reaction
+                FROM message_reactions
+                WHERE message_id = %s
+                  AND user_id = %s
+                FOR UPDATE
+                """,
+                (message_id, user_id)
+            )
+
+            existing = cursor.fetchone()
+
+            if existing is not None and existing[0] == reaction:
+
+                # انتخاب مجدد همان واکنش: حذف
+                cursor.execute(
+                    """
+                    DELETE FROM message_reactions
+                    WHERE message_id = %s
+                      AND user_id = %s
+                    """,
+                    (message_id, user_id)
+                )
+
+                action = "removed"
+
+            else:
+
+                # ثبت واکنش جدید یا جایگزینی واکنش قبلی
+                cursor.execute(
+                    """
+                    INSERT INTO message_reactions
+                    (
+                        message_id,
+                        user_id,
+                        reaction
+                    )
+                    VALUES (%s, %s, %s)
+
+                    ON DUPLICATE KEY UPDATE
+                        reaction = VALUES(reaction),
+                        created_at = CURRENT_TIMESTAMP
+                    """,
+                    (message_id, user_id, reaction)
+                )
+
+                action = (
+                    "changed"
+                    if existing is not None
+                    else "added"
+                )
+
+        connection.commit()
+
+        return {
+            "conversation_id": conversation_id,
+            "action": action,
+            "message_id": message_id,
+            "reaction": (
+                None if action == "removed" else reaction
+            ),
+            "reactions": get_message_reactions([message_id])[
+                message_id
+            ]
+        }
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# حذف واکنش کاربر از یک پیام
+def remove_message_reaction(message_id, user_id):
+
+    if (
+        not isinstance(message_id, int)
+        or isinstance(message_id, bool)
+        or message_id <= 0
+    ):
+        raise ValueError("شناسه پیام معتبر نیست.")
+
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or user_id <= 0
+    ):
+        raise ValueError("شناسه کاربر معتبر نیست.")
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+
+            # بررسی عضویت و معتبر بودن پیام
+            cursor.execute(
+                """
+                SELECT messages.id, messages.conversation_id
+                FROM messages
+
+                JOIN conversation_members
+                    ON conversation_members.conversation_id =
+                       messages.conversation_id
+
+                WHERE messages.id = %s
+                  AND conversation_members.user_id = %s
+                  AND messages.deleted_at IS NULL
+                  AND messages.expires_at > NOW()
+
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (message_id, user_id)
+            )
+
+            message_row = cursor.fetchone()
+
+            if message_row is None:
+                raise ValueError(
+                    "پیام پیدا نشد، منقضی شده یا شما عضو گفت‌وگو نیستید."
+                )
+
+            conversation_id = message_row[1]
+
+            cursor.execute(
+                """
+                DELETE FROM message_reactions
+                WHERE message_id = %s
+                  AND user_id = %s
+                """,
+                (message_id, user_id)
+            )
+
+            removed = cursor.rowcount > 0
+
+        connection.commit()
+
+        return {
+            "conversation_id": conversation_id,
+            "removed": removed,
+            "message_id": message_id,
+            "reactions": get_message_reactions([message_id])[
+                message_id
+            ]
+        }
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()

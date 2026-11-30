@@ -65,7 +65,10 @@ from database import (
     mark_notification_read,
     mark_all_notifications_read,
     mark_notifications_read_by_message,
-    get_reply_preview
+    get_reply_preview,
+    get_message_reactions,
+    set_message_reaction,
+    remove_message_reaction
 )
 
 
@@ -1668,6 +1671,13 @@ async def send_message_history(
             message_ids
         )
 
+        # دریافت گروهی واکنش‌های تمام پیام‌های تاریخچه
+
+        reactions_by_message = await asyncio.to_thread(
+            get_message_reactions,
+            message_ids
+        )
+
         messages_data = []
 
         for message in history:
@@ -1743,6 +1753,11 @@ async def send_message_history(
                 ),
 
                 "attachments": attachments_data,
+
+                "reactions": reactions_by_message.get(
+                    message["id"],
+                    []
+                ),
 
                 "delivery_status": delivery_status
 
@@ -2894,6 +2909,167 @@ async def websocket_endpoint(websocket: WebSocket):
                     f"تعداد اتصال‌های دریافت‌کننده: "
                     f"{successful_typing_sends}"
                 )
+
+                continue
+
+
+
+            # ==================================
+            # ثبت یا جایگزینی واکنش پیام
+            # ==================================
+
+            if data.get("type") in (
+                "add_reaction",
+                "remove_reaction"
+            ):
+
+                event_type = data.get("type")
+
+                message_id = data.get("message_id")
+
+                if (
+                    not isinstance(message_id, int)
+                    or isinstance(message_id, bool)
+                    or message_id <= 0
+                ):
+
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": "شناسه پیام برای واکنش معتبر نیست."
+                    }, ensure_ascii=False))
+
+                    continue
+
+                # محدودیت اختصاصی رویدادهای واکنش
+
+                if check_rate_limit(
+                    f"reaction:{user_id}",
+                    30,
+                    10
+                ):
+
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": "تعداد درخواست‌های واکنش بیش از حد مجاز است."
+                    }, ensure_ascii=False))
+
+                    continue
+
+                try:
+
+                    if event_type == "add_reaction":
+
+                        reaction = data.get("reaction")
+
+                        if not isinstance(reaction, str):
+
+                            raise ValueError(
+                                "نوع واکنش معتبر نیست."
+                            )
+
+                        result = await asyncio.to_thread(
+                            set_message_reaction,
+                            message_id,
+                            user_id,
+                            reaction
+                        )
+
+                        action = result["action"]
+
+                        reaction_value = result["reaction"]
+
+                    else:
+
+                        result = await asyncio.to_thread(
+                            remove_message_reaction,
+                            message_id,
+                            user_id
+                        )
+
+                        action = (
+                            "removed"
+                            if result["removed"]
+                            else "unchanged"
+                        )
+
+                        reaction_value = None
+
+                    conversation_id = result["conversation_id"]
+
+                    # آماده‌سازی وضعیت جدید واکنش
+
+                    reaction_data = {
+
+                        "type": "reaction_updated",
+
+                        "message_id": message_id,
+
+                        "conversation_id": conversation_id,
+
+                        "user_id": user_id,
+
+                        "username": username,
+
+                        "action": action,
+
+                        "reaction": reaction_value,
+
+                        "reactions": result["reactions"]
+
+                    }
+
+                    # دریافت اعضای گفت‌وگو
+
+                    members = await asyncio.to_thread(
+                        get_conversation_members,
+                        conversation_id
+                    )
+
+                    # ارسال به تمام اعضا و تمام اتصال‌های فعال آن‌ها
+                    # تب مبدأ جداگانه به‌روزرسانی می‌شود.
+
+                    for member in members:
+
+                        await send_to_user(
+                            member["username"],
+                            reaction_data,
+                            exclude_websocket=websocket
+                        )
+
+                    # ارسال دقیقاً یک رویداد به تب مبدأ
+
+                    await websocket.send_text(
+                        json.dumps(
+                            reaction_data,
+                            ensure_ascii=False
+                        )
+                    )
+
+                    print(
+                        f"Reaction {action}: "
+                        f"message={message_id}, "
+                        f"user={username}, "
+                        f"conversation={conversation_id}"
+                    )
+
+                except ValueError as exc:
+
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": str(exc)
+                    }, ensure_ascii=False))
+
+                except Exception as exc:
+
+                    print(
+                        "Reaction handler error:",
+                        exc
+                    )
+
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": "در ثبت یا حذف واکنش خطایی رخ داد."
+                    }, ensure_ascii=False))
 
                 continue
 
