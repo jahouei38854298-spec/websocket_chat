@@ -960,9 +960,137 @@ def delete_expired_messages():
 
 
 
-# حذف پیام‌های منقضی‌شده همراه با استخراج نام فایل‌های پیوست
+# ==========================================
+# صف مستقل حذف فایل‌های پیوست
+# ==========================================
+
+def ensure_attachment_cleanup_queue():
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS attachment_cleanup_queue (
+                    id BIGINT NOT NULL AUTO_INCREMENT,
+                    stored_name VARCHAR(255) NOT NULL,
+                    attempts INT NOT NULL DEFAULT 0,
+                    last_error TEXT DEFAULT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        ON UPDATE CURRENT_TIMESTAMP,
+                    PRIMARY KEY (id),
+                    UNIQUE KEY uq_cleanup_stored_name (stored_name)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+
+        connection.commit()
+
+    except Exception:
+
+        connection.rollback()
+        raise
+
+    finally:
+
+        connection.close()
+
+
+def get_attachment_cleanup_jobs(limit=100):
+
+    ensure_attachment_cleanup_queue()
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT id, stored_name
+                FROM attachment_cleanup_queue
+                ORDER BY id ASC
+                LIMIT %s
+                """,
+                (limit,)
+            )
+
+            return cursor.fetchall()
+
+    finally:
+
+        connection.close()
+
+
+def delete_attachment_cleanup_job(job_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                DELETE FROM attachment_cleanup_queue
+                WHERE id = %s
+                """,
+                (job_id,)
+            )
+
+        connection.commit()
+
+    except Exception:
+
+        connection.rollback()
+        raise
+
+    finally:
+
+        connection.close()
+
+
+def update_attachment_cleanup_job_error(job_id, error):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE attachment_cleanup_queue
+                SET attempts = attempts + 1,
+                    last_error = %s
+                WHERE id = %s
+                """,
+                (str(error)[:2000], job_id)
+            )
+
+        connection.commit()
+
+    except Exception:
+
+        connection.rollback()
+        raise
+
+    finally:
+
+        connection.close()
+
+
+# حذف پیام‌های منقضی‌شده همراه با ثبت فایل‌ها در صف Cleanup
 
 def delete_expired_messages_with_attachments():
+
+    # ساخت جدول قبل از شروع تراکنش اصلی
+    ensure_attachment_cleanup_queue()
 
     connection = get_connection()
 
@@ -981,8 +1109,22 @@ def delete_expired_messages_with_attachments():
             )
 
             rows = cursor.fetchall()
-
             stored_names = [row[0] for row in rows]
+
+            # ثبت Jobها قبل از حذف پیام‌ها
+            for stored_name in stored_names:
+
+                if not stored_name:
+                    continue
+
+                cursor.execute(
+                    """
+                    INSERT IGNORE INTO attachment_cleanup_queue
+                    (stored_name)
+                    VALUES (%s)
+                    """,
+                    (stored_name,)
+                )
 
             cursor.execute(
                 """
@@ -993,14 +1135,13 @@ def delete_expired_messages_with_attachments():
 
             deleted_count = cursor.rowcount
 
-            connection.commit()
+        connection.commit()
 
-            return deleted_count, stored_names
+        return deleted_count, stored_names
 
     except Exception:
 
         connection.rollback()
-
         raise
 
     finally:
@@ -1008,7 +1149,7 @@ def delete_expired_messages_with_attachments():
         connection.close()
 
 
-# دریافت تمام گفت‌وگوهای یک کاربر
+
 
 def get_user_conversations(user_id):
 

@@ -43,6 +43,9 @@ from database import (
     get_conversation_messages,
     delete_expired_messages,
     delete_expired_messages_with_attachments,
+    get_attachment_cleanup_jobs,
+    delete_attachment_cleanup_job,
+    update_attachment_cleanup_job_error,
     register_user,
     get_user_by_username,
     get_all_users,
@@ -202,34 +205,94 @@ async def auto_delete_messages():
                 delete_expired_messages_with_attachments
             )
 
+            jobs = await asyncio.to_thread(
+                get_attachment_cleanup_jobs,
+                100
+            )
+
             deleted_files = 0
+            failed_files = 0
 
-            for stored_name in stored_names:
+            upload_root = UPLOAD_DIR.resolve()
 
-                if not stored_name or Path(stored_name).name != stored_name:
-                    continue
-
-                file_path = (UPLOAD_DIR / stored_name).resolve()
-
-                if file_path.parent != UPLOAD_DIR.resolve():
-                    continue
+            for job_id, stored_name in jobs:
 
                 try:
-                    if file_path.is_file():
-                        file_path.unlink()
-                        deleted_files += 1
 
-                except OSError as error:
+                    if (
+                        not stored_name
+                        or Path(stored_name).name != stored_name
+                    ):
+                        raise ValueError("Invalid stored filename")
+
+                    candidate = UPLOAD_DIR / stored_name
+
+                    # جلوگیری از حذف Symlink
+                    if candidate.is_symlink():
+                        raise ValueError("Symlink file rejected")
+
+                    file_path = candidate.resolve()
+
+                    # فایل فقط باید داخل uploads باشد
+                    if file_path.parent != upload_root:
+                        raise ValueError("Unsafe file path")
+
+                    # فایل مفقود، Job آن قابل پاک شدن است
+                    if not file_path.exists():
+
+                        await asyncio.to_thread(
+                            delete_attachment_cleanup_job,
+                            job_id
+                        )
+
+                        continue
+
+                    if not file_path.is_file():
+                        raise ValueError("Target is not a regular file")
+
+                    # حذف فیزیکی فایل
+                    await asyncio.to_thread(
+                        file_path.unlink
+                    )
+
+                    # حذف Job پس از موفقیت
+                    await asyncio.to_thread(
+                        delete_attachment_cleanup_job,
+                        job_id
+                    )
+
+                    deleted_files += 1
+
+                except Exception as error:
+
+                    failed_files += 1
+
+                    try:
+
+                        await asyncio.to_thread(
+                            update_attachment_cleanup_job_error,
+                            job_id,
+                            error
+                        )
+
+                    except Exception as db_error:
+
+                        print(
+                            "خطا در ثبت وضعیت Job حذف فایل:",
+                            db_error
+                        )
+
                     print(
-                        f"خطا در حذف فایل پیوست {stored_name}:",
+                        f"خطا در Cleanup فایل {stored_name}:",
                         error
                     )
 
-            if deleted_count > 0:
+            if deleted_count > 0 or deleted_files > 0:
 
                 print(
-                    f"{deleted_count} پیام منقضی‌شده و "
-                    f"{deleted_files} فایل پیوست حذف شد."
+                    f"{deleted_count} پیام منقضی، "
+                    f"{deleted_files} فایل فیزیکی حذف شد؛ "
+                    f"{failed_files} خطای حذف."
                 )
 
         except Exception as error:
@@ -241,10 +304,6 @@ async def auto_delete_messages():
 
         await asyncio.sleep(30)
 
-
-# ==========================================
-# 3. مدیریت شروع و توقف سرور
-# ==========================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
