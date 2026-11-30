@@ -18,7 +18,8 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
     UploadFile,
-    File
+    File,
+    Form
 )
 
 from fastapi.middleware.cors import CORSMiddleware
@@ -63,7 +64,8 @@ from database import (
     get_user_notifications,
     mark_notification_read,
     mark_all_notifications_read,
-    mark_notifications_read_by_message
+    mark_notifications_read_by_message,
+    get_reply_preview
 )
 
 
@@ -889,7 +891,8 @@ async def add_group_members_api(
 async def upload_attachment(
     conversation_id: int,
     request: Request,
-    upload: UploadFile = File(...)
+    upload: UploadFile = File(...),
+    reply_to_message_id: int | None = Form(None)
 ):
 
     temp_path = None
@@ -933,6 +936,13 @@ async def upload_attachment(
             raise HTTPException(
                 status_code=403,
                 detail="شما عضو این گفت‌وگو نیستید."
+            )
+
+        # اعتبارسنجی شناسه پیام مرجع
+        if reply_to_message_id is not None and reply_to_message_id <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="شناسه پیام مرجع معتبر نیست."
             )
 
         # بررسی نام فایل
@@ -1074,7 +1084,8 @@ async def upload_attachment(
             original_name,
             stored_name,
             expected_mime,
-            file_size
+            file_size,
+            reply_to_message_id
         )
 
         database_saved = True
@@ -1083,6 +1094,12 @@ async def upload_attachment(
         attachment_id = result["attachment_id"]
 
         created_at = datetime.now().isoformat()
+
+        reply_preview = await asyncio.to_thread(
+            get_reply_preview,
+            conversation_id,
+            reply_to_message_id
+        )
 
         # اطلاعات مجاز پیوست برای کاربران
         attachment_data = {
@@ -1102,7 +1119,8 @@ async def upload_attachment(
             "conversation_id": conversation_id,
             "content": "[attachment]",
             "created_at": created_at,
-            "attachments": [attachment_data]
+            "attachments": [attachment_data],
+            **reply_preview
         }
 
         # دریافت اعضای گفت‌وگو
@@ -2953,11 +2971,41 @@ async def websocket_endpoint(websocket: WebSocket):
 
                     continue
 
-                message_id = await asyncio.to_thread(
-                    save_message,
-                    user_id,
+                reply_to_message_id = data.get("reply_to_message_id")
+
+                if (
+                    reply_to_message_id is not None
+                    and (
+                        not isinstance(reply_to_message_id, int)
+                        or isinstance(reply_to_message_id, bool)
+                        or reply_to_message_id <= 0
+                    )
+                ):
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": "شناسه پیام مرجع معتبر نیست."
+                    }, ensure_ascii=False))
+                    continue
+
+                try:
+                    message_id = await asyncio.to_thread(
+                        save_message,
+                        user_id,
+                        conversation_id,
+                        message_text,
+                        reply_to_message_id
+                    )
+                except ValueError as exc:
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": str(exc)
+                    }, ensure_ascii=False))
+                    continue
+
+                reply_preview = await asyncio.to_thread(
+                    get_reply_preview,
                     conversation_id,
-                    message_text
+                    reply_to_message_id
                 )
 
                 group_message_data = {
@@ -2971,7 +3019,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     "conversation_type": "group",
                     "title": conversation_info["title"],
                     "content": message_text,
-                    "created_at": datetime.now().isoformat()
+                    "created_at": datetime.now().isoformat(),
+                    **reply_preview
 
                 }
 
@@ -3040,11 +3089,21 @@ async def websocket_endpoint(websocket: WebSocket):
                 "message"
             )
 
+            reply_to_message_id = data.get("reply_to_message_id")
+
             # بررسی نوع اطلاعات
 
             if (
                 not isinstance(target_username, str)
                 or not isinstance(message_text, str)
+                or (
+                    reply_to_message_id is not None
+                    and (
+                        not isinstance(reply_to_message_id, int)
+                        or isinstance(reply_to_message_id, bool)
+                        or reply_to_message_id <= 0
+                    )
+                )
             ):
 
                 await websocket.send_text(
@@ -3160,11 +3219,27 @@ async def websocket_endpoint(websocket: WebSocket):
 
             # ذخیره پیام در دیتابیس
 
-            message_id = await asyncio.to_thread(
-                save_message,
-                sender_id,
+            try:
+                message_id = await asyncio.to_thread(
+                    save_message,
+                    sender_id,
+                    conversation_id,
+                    message_text,
+                    reply_to_message_id
+                )
+            except ValueError as exc:
+                await websocket.send_text(
+                    json.dumps({
+                        "type": "app_error",
+                        "message": str(exc)
+                    }, ensure_ascii=False)
+                )
+                continue
+
+            reply_preview = await asyncio.to_thread(
+                get_reply_preview,
                 conversation_id,
-                message_text
+                reply_to_message_id
             )
 
             print(
@@ -3190,7 +3265,9 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 "content": message_text,
 
-                "created_at": datetime.now().isoformat()
+                "created_at": datetime.now().isoformat(),
+
+                **reply_preview
 
             }
 

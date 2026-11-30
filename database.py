@@ -394,14 +394,112 @@ def get_conversation_members(conversation_id):
 
 
 
-# ذخیره پیام با زمان انقضای ۲۴ ساعته
-def save_message(sender_id, conversation_id, content):
+
+# اعتبارسنجی پیام اصلی برای Reply
+def validate_reply_target(cursor, conversation_id, reply_to_message_id):
+
+    if reply_to_message_id is None:
+        return
+
+    if (
+        not isinstance(reply_to_message_id, int)
+        or isinstance(reply_to_message_id, bool)
+        or reply_to_message_id <= 0
+    ):
+        raise ValueError("شناسه پیام اصلی برای Reply معتبر نیست.")
+
+    cursor.execute(
+        """
+        SELECT id
+        FROM messages
+        WHERE id = %s
+          AND conversation_id = %s
+          AND deleted_at IS NULL
+          AND expires_at > NOW()
+        LIMIT 1
+        """,
+        (reply_to_message_id, conversation_id)
+    )
+
+    if cursor.fetchone() is None:
+        raise ValueError(
+            "پیام اصلی پیدا نشد، حذف شده یا منقضی شده است."
+        )
+
+
+
+def get_reply_preview(conversation_id, reply_to_message_id):
+
+    if reply_to_message_id is None:
+        return {
+            "reply_to_message_id": None,
+            "reply_to_content": None,
+            "reply_to_username": None,
+            "reply_to_full_name": None
+        }
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    messages.id,
+                    messages.content,
+                    users.username,
+                    users.full_name
+                FROM messages
+                JOIN users ON messages.sender_id = users.id
+                WHERE messages.id = %s
+                  AND messages.conversation_id = %s
+                  AND messages.deleted_at IS NULL
+                  AND messages.expires_at > NOW()
+                LIMIT 1
+                """,
+                (reply_to_message_id, conversation_id)
+            )
+
+            row = cursor.fetchone()
+
+            if row is None:
+                return {
+                    "reply_to_message_id": reply_to_message_id,
+                    "reply_to_content": "پیام حذف شده یا منقضی شده",
+                    "reply_to_username": None,
+                    "reply_to_full_name": None
+                }
+
+            return {
+                "reply_to_message_id": row[0],
+                "reply_to_content": row[1],
+                "reply_to_username": row[2],
+                "reply_to_full_name": row[3]
+            }
+
+    finally:
+        connection.close()
+
+
+# ذخیره پیام با زمان انقضای ۲۴ ساعته و امکان Reply
+def save_message(
+    sender_id,
+    conversation_id,
+    content,
+    reply_to_message_id=None
+):
 
     connection = get_connection()
 
     try:
 
         with connection.cursor() as cursor:
+
+            validate_reply_target(
+                cursor,
+                conversation_id,
+                reply_to_message_id
+            )
 
             cursor.execute(
                 """
@@ -410,16 +508,23 @@ def save_message(sender_id, conversation_id, content):
                     sender_id,
                     conversation_id,
                     content,
+                    reply_to_message_id,
                     expires_at
                 )
                 VALUES (
                     %s,
                     %s,
                     %s,
+                    %s,
                     DATE_ADD(NOW(), INTERVAL 24 HOUR)
                 )
                 """,
-                (sender_id, conversation_id, content)
+                (
+                    sender_id,
+                    conversation_id,
+                    content,
+                    reply_to_message_id
+                )
             )
 
             connection.commit()
@@ -435,7 +540,6 @@ def save_message(sender_id, conversation_id, content):
     finally:
 
         connection.close()
-
 
 
 # ویرایش پیام توسط فرستنده اصلی
@@ -539,6 +643,7 @@ def delete_message(message_id, sender_id, conversation_id):
 
 
 # دریافت تاریخچه پیام‌های منقضی‌نشده
+
 def get_conversation_messages(conversation_id):
 
     connection = get_connection()
@@ -558,13 +663,49 @@ def get_conversation_messages(conversation_id):
                     messages.expires_at,
                     messages.edited_at,
                     users.username,
-                    users.full_name
+                    users.full_name,
+                    messages.reply_to_message_id,
+
+                    CASE
+                        WHEN messages.reply_to_message_id IS NULL
+                            THEN NULL
+
+                        WHEN reply.id IS NULL
+                            THEN 'پیام حذف شده یا منقضی شده'
+
+                        ELSE reply.content
+                    END AS reply_to_content,
+
+                    CASE
+                        WHEN reply.id IS NOT NULL
+                            THEN reply_user.username
+                        ELSE NULL
+                    END AS reply_to_username,
+
+                    CASE
+                        WHEN reply.id IS NOT NULL
+                            THEN reply_user.full_name
+                        ELSE NULL
+                    END AS reply_to_full_name
+
                 FROM messages
+
                 JOIN users
                     ON messages.sender_id = users.id
+
+                LEFT JOIN messages AS reply
+                    ON messages.reply_to_message_id = reply.id
+                    AND reply.conversation_id = messages.conversation_id
+                    AND reply.deleted_at IS NULL
+                    AND reply.expires_at > NOW()
+
+                LEFT JOIN users AS reply_user
+                    ON reply.sender_id = reply_user.id
+
                 WHERE messages.conversation_id = %s
                   AND messages.expires_at > NOW()
                   AND messages.deleted_at IS NULL
+
                 ORDER BY messages.created_at ASC
                 """,
                 (conversation_id,)
@@ -585,7 +726,11 @@ def get_conversation_messages(conversation_id):
                     "expires_at": row[5],
                     "edited_at": row[6],
                     "username": row[7],
-                    "full_name": row[8]
+                    "full_name": row[8],
+                    "reply_to_message_id": row[9],
+                    "reply_to_content": row[10],
+                    "reply_to_username": row[11],
+                    "reply_to_full_name": row[12]
                 })
 
             return messages
@@ -593,6 +738,7 @@ def get_conversation_messages(conversation_id):
     finally:
 
         connection.close()
+
 
 
 
@@ -1161,6 +1307,8 @@ def get_attachments_for_messages(message_ids):
 
 
 # ثبت پیام و اطلاعات پیوست در یک تراکنش
+
+# ثبت پیام و اطلاعات پیوست در یک تراکنش با امکان Reply
 def save_message_with_attachment(
     sender_id,
     conversation_id,
@@ -1168,7 +1316,8 @@ def save_message_with_attachment(
     original_name,
     stored_name,
     mime_type,
-    file_size
+    file_size,
+    reply_to_message_id=None
 ):
 
     connection = get_connection()
@@ -1176,6 +1325,12 @@ def save_message_with_attachment(
     try:
 
         with connection.cursor() as cursor:
+
+            validate_reply_target(
+                cursor,
+                conversation_id,
+                reply_to_message_id
+            )
 
             # ثبت پیام
             cursor.execute(
@@ -1185,16 +1340,23 @@ def save_message_with_attachment(
                     sender_id,
                     conversation_id,
                     content,
+                    reply_to_message_id,
                     expires_at
                 )
                 VALUES (
                     %s,
                     %s,
                     %s,
+                    %s,
                     DATE_ADD(NOW(), INTERVAL 24 HOUR)
                 )
                 """,
-                (sender_id, conversation_id, content)
+                (
+                    sender_id,
+                    conversation_id,
+                    content,
+                    reply_to_message_id
+                )
             )
 
             message_id = cursor.lastrowid
@@ -1241,8 +1403,6 @@ def save_message_with_attachment(
         connection.close()
 
 
-
-# ==========================================
 # دریافت اطلاعات پیوست برای دانلود امن
 # ==========================================
 
