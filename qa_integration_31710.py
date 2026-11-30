@@ -25,6 +25,9 @@ async def run_test():
 
     original_upload_dir = main.UPLOAD_DIR
     original_cleanup = main.delete_expired_messages_with_attachments
+    original_get_jobs = main.get_attachment_cleanup_jobs
+    original_delete_job = main.delete_attachment_cleanup_job
+    original_update_error = main.update_attachment_cleanup_job_error
     original_sleep = asyncio.sleep
     original_unlink = Path.unlink
 
@@ -75,6 +78,29 @@ async def run_test():
             lambda: (4, test_names)
         )
 
+        # شبیه‌سازی Queue مستقل برای تست
+        test_jobs = list(enumerate(test_names, start=1))
+        test_errors = []
+
+        main.get_attachment_cleanup_jobs = (
+            lambda limit=100: list(test_jobs)
+        )
+
+        def fake_delete_job(job_id):
+
+            test_jobs[:] = [
+                job for job in test_jobs
+                if job[0] != job_id
+            ]
+
+        main.delete_attachment_cleanup_job = fake_delete_job
+
+        main.update_attachment_cleanup_job_error = (
+            lambda job_id, error: test_errors.append(
+                (job_id, str(error))
+            )
+        )
+
         # شبیه‌سازی خطای حذف فقط برای فایل آزمایشی مشخص
         def controlled_unlink(path, *args, **kwargs):
 
@@ -100,6 +126,9 @@ async def run_test():
             main.delete_expired_messages_with_attachments = (
                 original_cleanup
             )
+            main.get_attachment_cleanup_jobs = original_get_jobs
+            main.delete_attachment_cleanup_job = original_delete_job
+            main.update_attachment_cleanup_job_error = original_update_error
             asyncio.sleep = original_sleep
             Path.unlink = original_unlink
 
