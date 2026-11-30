@@ -112,7 +112,7 @@ def get_user_by_username(username):
 
             cursor.execute(
                 """
-                SELECT id, username, password_hash, full_name
+                SELECT id, username, password_hash, full_name, profile_image
                 FROM users
                 WHERE username = %s
                 """,
@@ -128,7 +128,8 @@ def get_user_by_username(username):
                 "id": result[0],
                 "username": result[1],
                 "password_hash": result[2],
-                "full_name": result[3]
+                "full_name": result[3],
+                "profile_image": result[4]
             }
 
     finally:
@@ -139,6 +140,73 @@ def get_user_by_username(username):
 
 
 # دریافت فهرست تمام کاربران ثبت‌نام‌شده همراه آخرین بازدید
+def update_user_full_name(user_id, full_name):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE users
+                SET full_name = %s
+                WHERE id = %s
+                """,
+                (full_name, user_id)
+            )
+
+            connection.commit()
+
+            return cursor.rowcount == 1
+
+    except Exception:
+
+        connection.rollback()
+
+        raise
+
+    finally:
+
+        connection.close()
+
+
+
+# تغییر هش رمز عبور کاربر
+def update_user_password_hash(user_id, password_hash):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE users
+                SET password_hash = %s
+                WHERE id = %s
+                """,
+                (password_hash, user_id)
+            )
+
+            connection.commit()
+
+            return cursor.rowcount == 1
+
+    except Exception:
+
+        connection.rollback()
+
+        raise
+
+    finally:
+
+        connection.close()
+
+
+
 def get_all_users():
 
     connection = get_connection()
@@ -153,7 +221,8 @@ def get_all_users():
                     id,
                     username,
                     full_name,
-                    last_seen
+                    last_seen,
+                    profile_image
                 FROM users
                 ORDER BY username
                 """
@@ -169,7 +238,8 @@ def get_all_users():
                     "id": row[0],
                     "username": row[1],
                     "full_name": row[2],
-                    "last_seen": row[3]
+                    "last_seen": row[3],
+                    "profile_image": row[4]
                 })
 
             return users
@@ -686,7 +756,9 @@ def get_conversation_messages(conversation_id):
                         WHEN reply.id IS NOT NULL
                             THEN reply_user.full_name
                         ELSE NULL
-                    END AS reply_to_full_name
+                    END AS reply_to_full_name,
+
+                    users.profile_image
 
                 FROM messages
 
@@ -730,7 +802,8 @@ def get_conversation_messages(conversation_id):
                     "reply_to_message_id": row[9],
                     "reply_to_content": row[10],
                     "reply_to_username": row[11],
-                    "reply_to_full_name": row[12]
+                    "reply_to_full_name": row[12],
+                    "profile_image": row[13]
                 })
 
             return messages
@@ -847,6 +920,55 @@ def delete_expired_messages():
 
         connection.close()
 
+
+
+
+# حذف پیام‌های منقضی‌شده همراه با استخراج نام فایل‌های پیوست
+
+def delete_expired_messages_with_attachments():
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT DISTINCT a.stored_name
+                FROM message_attachments AS a
+                INNER JOIN messages AS m
+                    ON m.id = a.message_id
+                WHERE m.expires_at <= NOW()
+                """
+            )
+
+            rows = cursor.fetchall()
+
+            stored_names = [row[0] for row in rows]
+
+            cursor.execute(
+                """
+                DELETE FROM messages
+                WHERE expires_at <= NOW()
+                """
+            )
+
+            deleted_count = cursor.rowcount
+
+            connection.commit()
+
+            return deleted_count, stored_names
+
+    except Exception:
+
+        connection.rollback()
+
+        raise
+
+    finally:
+
+        connection.close()
 
 
 # دریافت تمام گفت‌وگوهای یک کاربر
@@ -1717,7 +1839,8 @@ def create_notification(
     allowed_types = {
         "private_message",
         "group_message",
-        "attachment"
+        "attachment",
+        "voice_message"
     }
 
     if notification_type not in allowed_types:
@@ -2310,4 +2433,65 @@ def remove_message_reaction(message_id, user_id):
         raise
 
     finally:
+        connection.close()
+
+
+
+# دریافت نام فایل تصویر پروفایل کاربر
+def get_user_profile_image(user_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT profile_image
+                FROM users
+                WHERE id = %s
+                """,
+                (user_id,)
+            )
+
+            result = cursor.fetchone()
+
+            return result[0] if result else None
+
+    finally:
+
+        connection.close()
+
+
+# به‌روزرسانی تصویر پروفایل کاربر
+def update_user_profile_image(user_id, profile_image):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE users
+                SET profile_image = %s
+                WHERE id = %s
+                """,
+                (profile_image, user_id)
+            )
+
+            connection.commit()
+
+            return cursor.rowcount == 1
+
+    except Exception:
+
+        connection.rollback()
+
+        raise
+
+    finally:
+
         connection.close()

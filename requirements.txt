@@ -5,3 +5,4 @@ python-dotenv==1.2.4
 pwdlib[argon2]==0.3.1
 itsdangerous==2.2.0
 python-multipart==0.0.32
+Pillow==12.3.0

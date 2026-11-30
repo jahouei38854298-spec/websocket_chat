@@ -211,6 +211,106 @@
 
         </div>
 
+        <!-- بخش پروفایل کاربر -->
+
+        <div class="section">
+
+            <h3>پروفایل من</h3>
+
+            <div id="current-profile">
+                برای مشاهده اطلاعات پروفایل وارد حساب کاربری شوید.
+            </div>
+
+            <div id="profile-image-area">
+
+                <h4>تصویر پروفایل</h4>
+
+                <input
+                    type="file"
+                    id="profile-image-input"
+                    accept="image/jpeg,image/png,image/webp"
+                >
+
+                <button onclick="uploadProfileImage()">
+                    بارگذاری تصویر پروفایل
+                </button>
+
+            </div>
+
+            <div id="profile-edit-area">
+
+                <label for="profile-full-name">نام نمایشی جدید:</label>
+
+                <input
+                    type="text"
+                    id="profile-full-name"
+                    maxlength="100"
+                    minlength="2"
+                    placeholder="نام و نام خانوادگی"
+                >
+
+                <button onclick="saveProfileName()">
+                    ذخیره نام نمایشی
+                </button>
+
+            </div>
+
+            <hr>
+
+            <div id="profile-password-area">
+
+                <h4>تغییر رمز عبور</h4>
+
+                <label for="current-password">
+                    رمز عبور فعلی:
+                </label>
+
+                <input
+                    type="password"
+                    id="current-password"
+                    minlength="8"
+                    maxlength="128"
+                    autocomplete="current-password"
+                    placeholder="رمز عبور فعلی"
+                >
+
+                <label for="new-password">
+                    رمز عبور جدید:
+                </label>
+
+                <input
+                    type="password"
+                    id="new-password"
+                    minlength="8"
+                    maxlength="128"
+                    autocomplete="new-password"
+                    placeholder="رمز عبور جدید"
+                >
+
+                <label for="confirm-new-password">
+                    تکرار رمز عبور جدید:
+                </label>
+
+                <input
+                    type="password"
+                    id="confirm-new-password"
+                    minlength="8"
+                    maxlength="128"
+                    autocomplete="new-password"
+                    placeholder="تکرار رمز عبور جدید"
+                >
+
+                <button
+                    type="button"
+                    onclick="changeProfilePassword()"
+                >
+                    تغییر رمز عبور
+                </button>
+
+            </div>
+
+        </div>
+
         <!-- بخش اتصال WebSocket -->
 
         <div class="section">
@@ -280,11 +380,36 @@
                 <input
                     type="file"
                     id="attachment-file"
-                    accept=".jpg,.jpeg,.png,.webp,.pdf,.txt"
+                    multiple
+                    accept=".jpg,.jpeg,.png,.webp,.pdf,.txt,.webm,.ogg,.mp3,audio/webm,audio/ogg,audio/mpeg"
                 >
                 <button type="button" onclick="uploadAttachment()">
                     ارسال فایل
                 </button>
+            </div>
+
+            <div id="upload-progress-list"></div>
+
+            <!-- کنترل ضبط پیام صوتی -->
+            <div class="send-area">
+                <button type="button" id="start-recording" onclick="startVoiceRecording()">
+                    شروع ضبط صدا
+                </button>
+                <button type="button" id="stop-recording" onclick="stopVoiceRecording()" disabled>
+                    توقف ضبط
+                </button>
+            </div>
+
+            <div id="voice-recording-preview" style="display:none;">
+                <audio id="voice-preview-audio" controls></audio>
+                <div class="send-area">
+                    <button type="button" onclick="sendRecordedVoice()">
+                        ارسال صدای ضبط‌شده
+                    </button>
+                    <button type="button" onclick="discardRecordedVoice()">
+                        لغو ضبط
+                    </button>
+                </div>
             </div>
 
 
@@ -443,6 +568,33 @@
         }
 
 
+        // ساخت عنصر تصویر پروفایل
+        function createProfileImage(imageUrl, altText, size) {
+
+            if (!imageUrl) {
+                return null;
+            }
+
+            const image = document.createElement("img");
+
+            image.src = API_URL + imageUrl + "?v=" + Date.now();
+            image.alt = altText || "تصویر پروفایل";
+            image.width = size;
+            image.height = size;
+            image.loading = "lazy";
+
+            image.style.width = size + "px";
+            image.style.height = size + "px";
+            image.style.objectFit = "cover";
+            image.style.borderRadius = "50%";
+            image.style.verticalAlign = "middle";
+            image.style.marginInlineEnd = "8px";
+            image.style.flexShrink = "0";
+
+            return image;
+        }
+
+
         // نمایش یک پیام دریافتی یا ذخیره شده
 
         function displayMessage(message) {
@@ -478,9 +630,23 @@
 
             title.className = "message-title";
 
-            title.textContent =
+            const senderImage = createProfileImage(
+                message.profile_image_url,
+                "تصویر " + (message.full_name || message.username || "فرستنده"),
+                32
+            );
+
+            if (senderImage) {
+                title.appendChild(senderImage);
+            }
+
+            const senderName = document.createElement("span");
+
+            senderName.textContent =
                 (message.full_name || message.username || "کاربر") +
                 " (" + (message.username || "نامشخص") + ")";
+
+            title.appendChild(senderName);
 
 
             // محتوای پیام
@@ -569,15 +735,133 @@
 
                 if (!attachment.id) return;
 
-                const link = document.createElement("a");
-
-                link.href =
+                const attachmentUrl =
                     API_URL + "/attachments/" +
                     encodeURIComponent(attachment.id);
 
+                const mimeType = attachment.mime_type || "";
+                const fileName = attachment.original_name || "پیوست";
+
+                // پیش‌نمایش تصویر و PDF با احراز هویت نشست
+                if (
+                    mimeType.startsWith("image/") ||
+                    mimeType === "application/pdf"
+                ) {
+
+                    const previewStatus = document.createElement("div");
+
+                    previewStatus.textContent = "در حال بارگذاری پیش‌نمایش...";
+                    previewStatus.style.fontSize = "12px";
+                    previewStatus.style.margin = "8px 0";
+
+                    div.appendChild(previewStatus);
+
+                    fetch(attachmentUrl, {
+                        method: "GET",
+                        credentials: "include"
+                    })
+                    .then(function(response) {
+
+                        if (!response.ok) {
+                            throw new Error("دریافت فایل ناموفق بود.");
+                        }
+
+                        return response.blob();
+
+                    })
+                    .then(function(blob) {
+
+                        const previewUrl = URL.createObjectURL(blob);
+
+                        previewStatus.remove();
+
+                        // پیش‌نمایش تصویر
+                        if (mimeType.startsWith("image/")) {
+
+                            const imageLink = document.createElement("a");
+
+                            imageLink.href = previewUrl;
+                            imageLink.target = "_blank";
+                            imageLink.rel = "noopener noreferrer";
+
+                            const image = document.createElement("img");
+
+                            image.src = previewUrl;
+                            image.alt = fileName;
+                            image.loading = "lazy";
+                            image.style.display = "block";
+                            image.style.maxWidth = "100%";
+                            image.style.maxHeight = "250px";
+                            image.style.width = "auto";
+                            image.style.height = "auto";
+                            image.style.objectFit = "contain";
+                            image.style.margin = "8px 0";
+                            image.style.cursor = "pointer";
+                            image.style.borderRadius = "6px";
+
+                            imageLink.appendChild(image);
+                            div.appendChild(imageLink);
+
+                        }
+
+                        // پیش‌نمایش PDF
+                        else if (mimeType === "application/pdf") {
+
+                            const pdfFrame = document.createElement("iframe");
+
+                            pdfFrame.src = previewUrl;
+                            pdfFrame.title = "پیش‌نمایش " + fileName;
+                            pdfFrame.style.display = "block";
+                            pdfFrame.style.width = "100%";
+                            pdfFrame.style.height = "420px";
+                            pdfFrame.style.border = "1px solid #ddd";
+                            pdfFrame.style.borderRadius = "6px";
+                            pdfFrame.style.margin = "8px 0";
+
+                            div.appendChild(pdfFrame);
+
+                        }
+
+                    })
+                    .catch(function(error) {
+
+                        previewStatus.textContent =
+                            "نمایش پیش‌نمایش ممکن نیست: " + error.message;
+
+                        console.error(
+                            "Attachment preview error:",
+                            error
+                        );
+
+                    });
+
+                }
+
+                // پخش فایل صوتی
+                if (
+                    mimeType === "audio/webm" ||
+                    mimeType === "audio/ogg" ||
+                    mimeType === "audio/mpeg"
+                ) {
+
+                    const audio = document.createElement("audio");
+
+                    audio.controls = true;
+                    audio.preload = "metadata";
+                    audio.src = attachmentUrl;
+                    audio.style.display = "block";
+
+                    div.appendChild(audio);
+
+                }
+
+                // لینک دانلود فایل
+                const link = document.createElement("a");
+
+                link.href = attachmentUrl;
+
                 link.textContent =
-                    "دانلود فایل: " +
-                    (attachment.original_name || "پیوست");
+                    "دانلود فایل: " + fileName;
 
                 link.target = "_blank";
                 link.rel = "noopener noreferrer";
@@ -1133,6 +1417,420 @@
         }
 
 
+        // نمایش اطلاعات پروفایل کاربر
+
+        function renderCurrentProfile() {
+
+            const profileElement =
+                document.getElementById("current-profile");
+
+            if (!profileElement) {
+                return;
+            }
+
+            profileElement.innerHTML = "";
+
+            if (!currentUser) {
+
+                profileElement.textContent =
+                    "برای مشاهده اطلاعات پروفایل وارد حساب کاربری شوید.";
+
+                return;
+            }
+
+            if (currentUser.profile_image_url) {
+
+                const profileImage = document.createElement("img");
+
+                profileImage.src =
+                    API_URL + currentUser.profile_image_url +
+                    "?v=" + Date.now();
+
+                profileImage.alt = "تصویر پروفایل";
+
+                profileImage.width = 120;
+                profileImage.height = 120;
+
+                profileImage.style.objectFit = "cover";
+                profileImage.style.borderRadius = "50%";
+                profileImage.style.display = "block";
+                profileImage.style.marginBottom = "12px";
+
+                profileElement.appendChild(profileImage);
+
+            }
+
+            const profileFields = [
+                ["شناسه کاربر", currentUser.user_id],
+                ["نام کاربری", currentUser.username],
+                ["نام کامل", currentUser.full_name]
+            ];
+
+            profileFields.forEach(function(field) {
+
+                const row = document.createElement("p");
+
+                const label = document.createElement("strong");
+
+                const value = document.createElement("span");
+
+                label.textContent = field[0] + ": ";
+
+                value.textContent =
+                    field[1] === null || field[1] === undefined
+                        ? "-"
+                        : String(field[1]);
+
+                row.appendChild(label);
+
+                row.appendChild(value);
+
+                profileElement.appendChild(row);
+
+            });
+
+        }
+
+
+        // دریافت اطلاعات پروفایل از سرور
+
+        async function loadCurrentProfile() {
+
+            try {
+
+                const response = await fetch(
+                    API_URL + "/me",
+                    {
+                        method: "GET",
+                        credentials: "include"
+                    }
+                );
+
+                if (!response.ok) {
+
+                    throw new Error(
+                        "دریافت اطلاعات پروفایل ناموفق بود."
+                    );
+
+                }
+
+                currentUser = await response.json();
+
+                renderCurrentProfile();
+
+                return true;
+
+            } catch (error) {
+
+                console.error(
+                    "خطای دریافت پروفایل:",
+                    error
+                );
+
+                return false;
+
+            }
+
+        }
+
+
+
+        // بارگذاری تصویر پروفایل
+
+        async function uploadProfileImage() {
+
+            if (!currentUser) {
+
+                alert("ابتدا وارد حساب کاربری شوید.");
+
+                return;
+
+            }
+
+            const input =
+                document.getElementById("profile-image-input");
+
+            const file = input.files[0];
+
+            if (!file) {
+
+                alert("ابتدا یک تصویر انتخاب کنید.");
+
+                return;
+
+            }
+
+            const allowedTypes = [
+                "image/jpeg",
+                "image/png",
+                "image/webp"
+            ];
+
+            if (!allowedTypes.includes(file.type)) {
+
+                alert("فقط تصاویر JPEG، PNG و WebP مجاز هستند.");
+
+                return;
+
+            }
+
+            if (file.size > 5 * 1024 * 1024) {
+
+                alert("حجم تصویر نباید بیشتر از ۵ مگابایت باشد.");
+
+                return;
+
+            }
+
+            const formData = new FormData();
+
+            formData.append("upload", file);
+
+            try {
+
+                const response = await fetch(
+                    API_URL + "/profile/image",
+                    {
+                        method: "POST",
+                        credentials: "include",
+                        body: formData
+                    }
+                );
+
+                const data = await response.json();
+
+                if (!response.ok) {
+
+                    alert(
+                        data.detail ||
+                        "بارگذاری تصویر ناموفق بود."
+                    );
+
+                    return;
+
+                }
+
+                input.value = "";
+
+                await loadCurrentProfile();
+
+                alert(
+                    data.message ||
+                    "تصویر پروفایل با موفقیت ذخیره شد."
+                );
+
+            } catch (error) {
+
+                console.error(
+                    "خطای بارگذاری تصویر پروفایل:",
+                    error
+                );
+
+                alert("ارتباط با سرور برقرار نشد.");
+
+            }
+
+        }
+
+
+// ذخیره نام نمایشی جدید
+
+        async function saveProfileName() {
+
+            if (!currentUser) {
+
+                alert("ابتدا وارد حساب کاربری شوید.");
+
+                return;
+
+            }
+
+            const fullNameInput =
+                document.getElementById("profile-full-name");
+
+            const fullName = fullNameInput.value.trim();
+
+            if (fullName.length < 2 || fullName.length > 100) {
+
+                alert("نام نمایشی باید بین ۲ تا ۱۰۰ نویسه باشد.");
+
+                return;
+
+            }
+
+            try {
+
+                const response = await fetch(
+                    API_URL + "/profile",
+                    {
+                        method: "PUT",
+
+                        headers: {
+                            "Content-Type": "application/json"
+                        },
+
+                        credentials: "include",
+
+                        body: JSON.stringify({
+                            full_name: fullName
+                        })
+                    }
+                );
+
+                const data = await response.json();
+
+                if (!response.ok) {
+
+                    alert(
+                        data.detail ||
+                        "تغییر نام نمایشی ناموفق بود."
+                    );
+
+                    return;
+
+                }
+
+                currentUser = {
+                    user_id: data.user_id,
+                    username: data.username,
+                    full_name: data.full_name
+                };
+
+                renderCurrentProfile();
+
+                fullNameInput.value = data.full_name;
+
+                alert(
+                    data.message ||
+                    "نام نمایشی با موفقیت تغییر کرد."
+                );
+
+            } catch (error) {
+
+                console.error(
+                    "خطای تغییر نام نمایشی:",
+                    error
+                );
+
+                alert("ارتباط با سرور برقرار نشد.");
+
+            }
+
+        }
+
+
+        // تغییر رمز عبور پروفایل
+
+        async function changeProfilePassword() {
+
+            if (!currentUser) {
+
+                alert("ابتدا وارد حساب کاربری شوید.");
+
+                return;
+
+            }
+
+            const currentInput =
+                document.getElementById("current-password");
+
+            const newInput =
+                document.getElementById("new-password");
+
+            const confirmInput =
+                document.getElementById("confirm-new-password");
+
+            const currentPassword = currentInput.value;
+
+            const newPassword = newInput.value;
+
+            const confirmPassword = confirmInput.value;
+
+            if (
+                currentPassword.length < 8 ||
+                currentPassword.length > 128 ||
+                newPassword.length < 8 ||
+                newPassword.length > 128
+            ) {
+
+                alert("رمز عبور باید بین ۸ تا ۱۲۸ نویسه باشد.");
+
+                return;
+
+            }
+
+            if (newPassword !== confirmPassword) {
+
+                alert("رمز جدید و تکرار آن یکسان نیستند.");
+
+                return;
+
+            }
+
+            if (currentPassword === newPassword) {
+
+                alert("رمز جدید باید با رمز فعلی متفاوت باشد.");
+
+                return;
+
+            }
+
+            try {
+
+                const response = await fetch(
+                    API_URL + "/profile/password",
+                    {
+                        method: "PUT",
+
+                        headers: {
+                            "Content-Type": "application/json"
+                        },
+
+                        credentials: "include",
+
+                        body: JSON.stringify({
+                            current_password: currentPassword,
+                            new_password: newPassword
+                        })
+                    }
+                );
+
+                const data = await response.json();
+
+                if (!response.ok) {
+
+                    alert(
+                        data.detail ||
+                        "تغییر رمز عبور ناموفق بود."
+                    );
+
+                    return;
+
+                }
+
+                currentInput.value = "";
+                newInput.value = "";
+                confirmInput.value = "";
+
+                alert(
+                    data.message ||
+                    "رمز عبور با موفقیت تغییر کرد."
+                );
+
+            } catch (error) {
+
+                console.error(
+                    "خطای تغییر رمز عبور:",
+                    error
+                );
+
+                alert("ارتباط با سرور برقرار نشد.");
+
+            }
+
+        }
+
+
         // ورود کاربر
 
         async function login() {
@@ -1187,6 +1885,8 @@
 
                 }
 
+
+                await loadCurrentProfile();
 
                 alert("ورود با موفقیت انجام شد");
 
@@ -1249,6 +1949,8 @@
                 // ذخیره اطلاعات کاربر
 
                 currentUser = userData;
+
+                renderCurrentProfile();
 
 
                 // پاک کردن شناسه‌های رسید قبلی
@@ -1369,6 +2071,18 @@
                                 const userRow = document.createElement("div");
 
                                 userRow.className = "user-status";
+
+                                // نمایش تصویر پروفایل کاربر
+
+                                const userImage = createProfileImage(
+                                    user.profile_image_url,
+                                    "تصویر " + (user.full_name || user.username),
+                                    32
+                                );
+
+                                if (userImage) {
+                                    userRow.appendChild(userImage);
+                                }
 
                                 // نمایش نام کامل و نام کاربری
 
@@ -2029,17 +2743,349 @@
         }
 
 
-        // آپلود فایل در گفت‌وگوی فعال
+        // متغیرهای ضبط پیام صوتی
+
+        let voiceRecorder = null;
+        let voiceRecordingStream = null;
+        let voiceRecordingChunks = [];
+        let recordedVoiceFile = null;
+
+
+        // شروع ضبط با میکروفون
+
+        async function startVoiceRecording() {
+
+            if (!currentConversationId) {
+                alert("ابتدا یک گفت‌وگو را فعال کنید.");
+                return;
+            }
+
+            if (
+                !navigator.mediaDevices ||
+                !navigator.mediaDevices.getUserMedia ||
+                !window.MediaRecorder
+            ) {
+                alert("مرورگر شما از ضبط صدا پشتیبانی نمی‌کند یا دسترسی امن لازم فراهم نیست.");
+                return;
+            }
+
+            try {
+
+                voiceRecordingStream =
+                    await navigator.mediaDevices.getUserMedia({
+                        audio: {
+                            echoCancellation: false,
+                            noiseSuppression: false,
+                            autoGainControl: false
+                        }
+                    });
+
+                let recorderOptions = {};
+
+                if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) {
+                    recorderOptions.mimeType = "audio/webm;codecs=opus";
+                } else if (
+                    MediaRecorder.isTypeSupported("audio/ogg;codecs=opus")
+                ) {
+                    recorderOptions.mimeType = "audio/ogg;codecs=opus";
+                }
+
+                voiceRecordingChunks = [];
+
+                recorderOptions.audioBitsPerSecond = 128000;
+
+                voiceRecorder = new MediaRecorder(
+                    voiceRecordingStream,
+                    recorderOptions
+                );
+
+                voiceRecorder.addEventListener(
+                    "dataavailable",
+                    function(event) {
+
+                        if (event.data && event.data.size > 0) {
+                            voiceRecordingChunks.push(event.data);
+                        }
+
+                    }
+                );
+
+                voiceRecorder.addEventListener("stop", function() {
+
+                    const mimeType = voiceRecorder.mimeType ||
+                        (voiceRecordingChunks[0] &&
+                         voiceRecordingChunks[0].type) ||
+                        "audio/webm";
+
+                    const audioBlob = new Blob(
+                        voiceRecordingChunks,
+                        { type: mimeType }
+                    );
+
+                    const extension = mimeType.includes("ogg")
+                        ? "ogg"
+                        : "webm";
+
+                    recordedVoiceFile = new File(
+                        [audioBlob],
+                        "voice_message_" + Date.now() + "." + extension,
+                        { type: mimeType }
+                    );
+
+                    document.getElementById(
+                        "voice-preview-audio"
+                    ).src = URL.createObjectURL(audioBlob);
+
+                    document.getElementById(
+                        "voice-recording-preview"
+                    ).style.display = "block";
+
+                    document.getElementById(
+                        "start-recording"
+                    ).disabled = false;
+
+                    document.getElementById(
+                        "stop-recording"
+                    ).disabled = true;
+
+                    if (voiceRecordingStream) {
+
+                        voiceRecordingStream.getTracks().forEach(
+                            track => track.stop()
+                        );
+
+                        voiceRecordingStream = null;
+
+                    }
+
+                    setStatus("ضبط صدا تمام شد؛ می‌توانید گوش کنید.");
+
+                });
+
+                voiceRecorder.start();
+
+                document.getElementById(
+                    "start-recording"
+                ).disabled = true;
+
+                document.getElementById(
+                    "stop-recording"
+                ).disabled = false;
+
+                document.getElementById(
+                    "voice-recording-preview"
+                ).style.display = "none";
+
+                setStatus("ضبط پیام صوتی در حال انجام است...");
+
+            } catch (error) {
+
+                console.error("خطا در دسترسی به میکروفون:", error);
+
+                alert(
+                    "دسترسی به میکروفون ممکن نشد. " +
+                    "لطفاً مجوز میکروفون مرورگر را بررسی کنید."
+                );
+
+                if (voiceRecordingStream) {
+
+                    voiceRecordingStream.getTracks().forEach(
+                        track => track.stop()
+                    );
+
+                    voiceRecordingStream = null;
+
+                }
+
+                document.getElementById(
+                    "start-recording"
+                ).disabled = false;
+
+                document.getElementById(
+                    "stop-recording"
+                ).disabled = true;
+
+            }
+
+        }
+
+
+        // توقف ضبط
+
+        function stopVoiceRecording() {
+
+            if (
+                voiceRecorder &&
+                voiceRecorder.state !== "inactive"
+            ) {
+                voiceRecorder.stop();
+            }
+
+        }
+
+
+        // ارسال صدای ضبط‌شده با تابع آپلود فعلی
+
+        async function sendRecordedVoice() {
+
+            if (!recordedVoiceFile) {
+                alert("صدای ضبط‌شده‌ای وجود ندارد.");
+                return;
+            }
+
+            const fileInput = document.getElementById(
+                "attachment-file"
+            );
+
+            const transfer = new DataTransfer();
+
+            transfer.items.add(recordedVoiceFile);
+
+            fileInput.files = transfer.files;
+
+            await uploadAttachment();
+
+            if (!fileInput.files.length) {
+                discardRecordedVoice();
+            }
+
+        }
+
+
+        // لغو ضبط و پاک کردن پیش‌نمایش
+
+        function discardRecordedVoice() {
+
+            const audio = document.getElementById(
+                "voice-preview-audio"
+            );
+
+            if (audio.src) {
+
+                URL.revokeObjectURL(audio.src);
+
+                audio.pause();
+
+                audio.removeAttribute("src");
+
+                audio.load();
+
+            }
+
+            recordedVoiceFile = null;
+
+            document.getElementById(
+                "voice-recording-preview"
+            ).style.display = "none";
+
+            document.getElementById(
+                "start-recording"
+            ).disabled = false;
+
+            document.getElementById(
+                "stop-recording"
+            ).disabled = true;
+
+        }
+
+
+
+        // آپلود یک فایل همراه با نمایش درصد پیشرفت
+
+        function uploadSingleFile(file, conversationId, progressBar, statusText) {
+
+            return new Promise((resolve, reject) => {
+
+                const formData = new FormData();
+                formData.append("upload", file);
+
+                const xhr = new XMLHttpRequest();
+
+                xhr.open(
+                    "POST",
+                    API_URL + "/upload/" +
+                    encodeURIComponent(conversationId)
+                );
+
+                xhr.withCredentials = true;
+
+                xhr.upload.onprogress = function(event) {
+
+                    if (event.lengthComputable) {
+
+                        const percent = Math.round(
+                            (event.loaded / event.total) * 100
+                        );
+
+                        progressBar.value = percent;
+                        statusText.textContent =
+                            "در حال آپلود: " + percent + "%";
+
+                    }
+
+                };
+
+                xhr.onload = function() {
+
+                    let data = {};
+
+                    try {
+                        data = JSON.parse(xhr.responseText);
+                    } catch (error) {
+                        data = {};
+                    }
+
+                    if (xhr.status >= 200 && xhr.status < 300) {
+
+                        progressBar.value = 100;
+                        statusText.textContent = "آپلود موفق";
+
+                        resolve(data);
+
+                    } else {
+
+                        reject(
+                            new Error(
+                                data.detail || "آپلود فایل ناموفق بود."
+                            )
+                        );
+
+                    }
+
+                };
+
+                xhr.onerror = function() {
+                    reject(new Error("ارتباط با سرور برقرار نشد."));
+                };
+
+                xhr.onabort = function() {
+                    reject(new Error("آپلود لغو شد."));
+                };
+
+                xhr.send(formData);
+
+            });
+
+        }
+
+
+        // آپلود چند فایل در گفت‌وگوی فعال
 
         async function uploadAttachment() {
 
             const fileInput =
                 document.getElementById("attachment-file");
 
-            const file = fileInput.files[0];
+            const files = Array.from(fileInput.files);
 
-            if (!file) {
-                alert("ابتدا یک فایل انتخاب کنید.");
+            const progressList =
+                document.getElementById("upload-progress-list");
+
+            const uploadButton =
+                fileInput.parentElement.querySelector("button");
+
+            if (files.length === 0) {
+                alert("ابتدا حداقل یک فایل انتخاب کنید.");
                 return;
             }
 
@@ -2048,40 +3094,103 @@
                 return;
             }
 
-            if (file.size === 0 || file.size > 10 * 1024 * 1024) {
-                alert("حجم فایل باید بین صفر تا ۱۰ مگابایت باشد.");
+            const conversationId = currentConversationId;
+
+            const validFiles = files.filter(file => {
+
+                if (
+                    file.size === 0 ||
+                    file.size > 60 * 1024 * 1024
+                ) {
+                    alert(
+                        "حجم فایل " + file.name +
+                        " باید بیشتر از صفر و حداکثر ۶۰ مگابایت باشد."
+                    );
+
+                    return false;
+                }
+
+                return true;
+
+            });
+
+            if (validFiles.length === 0) {
                 return;
             }
 
-            const formData = new FormData();
-            formData.append("upload", file);
+            fileInput.disabled = true;
+            uploadButton.disabled = true;
+
+            progressList.replaceChildren();
+
+            let successCount = 0;
+            let failedCount = 0;
 
             try {
 
-                const response = await fetch(
-                    API_URL + "/upload/" +
-                    encodeURIComponent(currentConversationId),
-                    {
-                        method: "POST",
-                        credentials: "include",
-                        body: formData
+                for (const file of validFiles) {
+
+                    const item = document.createElement("div");
+                    item.style.margin = "8px 0";
+
+                    const name = document.createElement("div");
+                    name.textContent = file.name;
+
+                    const progressBar =
+                        document.createElement("progress");
+
+                    progressBar.max = 100;
+                    progressBar.value = 0;
+                    progressBar.style.width = "100%";
+
+                    const statusText = document.createElement("div");
+                    statusText.textContent = "در انتظار آپلود";
+
+                    item.appendChild(name);
+                    item.appendChild(progressBar);
+                    item.appendChild(statusText);
+
+                    progressList.appendChild(item);
+
+                    try {
+
+                        await uploadSingleFile(
+                            file,
+                            conversationId,
+                            progressBar,
+                            statusText
+                        );
+
+                        successCount++;
+
+                    } catch (error) {
+
+                        failedCount++;
+
+                        statusText.textContent =
+                            "خطا: " + error.message;
+
+                        console.error(
+                            "خطا در آپلود فایل " + file.name,
+                            error
+                        );
+
                     }
-                );
 
-                const data = await response.json();
-
-                if (!response.ok) {
-                    alert(data.detail || "آپلود فایل ناموفق بود.");
-                    return;
                 }
 
                 fileInput.value = "";
-                alert(data.message || "فایل ارسال شد.");
 
-            } catch (error) {
+                alert(
+                    "نتیجه آپلود:\n" +
+                    "موفق: " + successCount + "\n" +
+                    "ناموفق: " + failedCount
+                );
 
-                console.error("خطا در آپلود فایل:", error);
-                alert("ارتباط با سرور برقرار نشد.");
+            } finally {
+
+                fileInput.disabled = false;
+                uploadButton.disabled = false;
 
             }
 
@@ -2418,6 +3527,8 @@
             // پاک کردن اطلاعات کاربر
 
             currentUser = null;
+
+            renderCurrentProfile();
 
             receivedMessages.clear();
 

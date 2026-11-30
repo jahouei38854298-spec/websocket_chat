@@ -6,6 +6,8 @@ import time
 import uuid
 from pathlib import Path
 
+from PIL import Image, ImageOps, UnidentifiedImageError
+
 from datetime import datetime
 from contextlib import asynccontextmanager
 
@@ -40,6 +42,7 @@ from database import (
     save_message,
     get_conversation_messages,
     delete_expired_messages,
+    delete_expired_messages_with_attachments,
     register_user,
     get_user_by_username,
     get_all_users,
@@ -68,7 +71,11 @@ from database import (
     get_reply_preview,
     get_message_reactions,
     set_message_reaction,
-    remove_message_reaction
+    remove_message_reaction,
+    update_user_full_name,
+    update_user_password_hash,
+    get_user_profile_image,
+    update_user_profile_image
 )
 
 
@@ -159,8 +166,14 @@ UPLOAD_DIR.mkdir(
     exist_ok=True
 )
 
+PROFILE_IMAGE_DIR = UPLOAD_DIR / "profile_images"
+PROFILE_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+MAX_PROFILE_IMAGE_SIZE = 5 * 1024 * 1024
+MAX_PROFILE_IMAGE_PIXELS = 20_000_000
+
 # حداکثر حجم هر فایل: 10 مگابایت
-MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_FILE_SIZE = 60 * 1024 * 1024
 
 # انواع فایل‌های مجاز
 ALLOWED_MIME_TYPES = {
@@ -168,7 +181,10 @@ ALLOWED_MIME_TYPES = {
     "image/png",
     "image/webp",
     "application/pdf",
-    "text/plain"
+    "text/plain",
+    "audio/webm",
+    "audio/ogg",
+    "audio/mpeg"
 }
 
 
@@ -182,14 +198,38 @@ async def auto_delete_messages():
 
         try:
 
-            deleted_count = await asyncio.to_thread(
-                delete_expired_messages
+            deleted_count, stored_names = await asyncio.to_thread(
+                delete_expired_messages_with_attachments
             )
+
+            deleted_files = 0
+
+            for stored_name in stored_names:
+
+                if not stored_name or Path(stored_name).name != stored_name:
+                    continue
+
+                file_path = (UPLOAD_DIR / stored_name).resolve()
+
+                if file_path.parent != UPLOAD_DIR.resolve():
+                    continue
+
+                try:
+                    if file_path.is_file():
+                        file_path.unlink()
+                        deleted_files += 1
+
+                except OSError as error:
+                    print(
+                        f"خطا در حذف فایل پیوست {stored_name}:",
+                        error
+                    )
 
             if deleted_count > 0:
 
                 print(
-                    f"{deleted_count} پیام منقضی‌شده حذف شد."
+                    f"{deleted_count} پیام منقضی‌شده و "
+                    f"{deleted_files} فایل پیوست حذف شد."
                 )
 
         except Exception as error:
@@ -345,6 +385,30 @@ class LoginData(BaseModel):
     )
 
 
+# مدل تغییر نام نمایشی پروفایل
+
+class UpdateProfileData(BaseModel):
+
+    full_name: str = Field(
+        min_length=2,
+        max_length=100
+    )
+
+
+# مدل اطلاعات تغییر رمز عبور
+class ChangePasswordData(BaseModel):
+
+    current_password: str = Field(
+        min_length=8,
+        max_length=128
+    )
+
+    new_password: str = Field(
+        min_length=8,
+        max_length=128
+    )
+
+
 # ==========================================
 # 9. ثبت‌نام کاربر
 # ==========================================
@@ -470,7 +534,12 @@ async def login(
         "message": "ورود با موفقیت انجام شد.",
         "user_id": user["id"],
         "username": user["username"],
-        "full_name": user["full_name"]
+        "full_name": user["full_name"],
+        "profile_image_url": (
+            f"/profile/image/{user['id']}"
+            if user.get("profile_image")
+            else None
+        )
     }
 
 
@@ -518,11 +587,551 @@ async def get_current_user(request: Request):
     return {
         "user_id": user["id"],
         "username": user["username"],
-        "full_name": user["full_name"]
+        "full_name": user["full_name"],
+        "profile_image_url": (
+            f"/profile/image/{user['id']}"
+            if user.get("profile_image")
+            else None
+        )
     }
 
 
 # ==========================================
+
+
+# ==========================================
+# بارگذاری و دریافت تصویر پروفایل
+# ==========================================
+
+@app.post("/profile/image")
+async def upload_profile_image(
+    request: Request,
+    upload: UploadFile = File(...)
+):
+
+    temp_path = None
+    processed_path = None
+    final_path = None
+    saved_to_database = False
+
+    try:
+
+        user_id = request.session.get("user_id")
+        username = request.session.get("username")
+
+        if (
+            not isinstance(user_id, int)
+            or isinstance(user_id, bool)
+            or not isinstance(username, str)
+            or not username
+        ):
+
+            request.session.clear()
+
+            raise HTTPException(
+                status_code=401,
+                detail="ابتدا وارد حساب کاربری شوید."
+            )
+
+        user = await asyncio.to_thread(
+            get_user_by_username,
+            username
+        )
+
+        if user is None or user["id"] != user_id:
+
+            request.session.clear()
+
+            raise HTTPException(
+                status_code=401,
+                detail="نشست کاربر معتبر نیست."
+            )
+
+        client_ip = get_client_ip(request)
+
+        if check_rate_limit(
+            f"profile-image:{user_id}:{client_ip}",
+            5,
+            900
+        ):
+
+            raise HTTPException(
+                status_code=429,
+                detail="تعداد بارگذاری‌ها بیش از حد مجاز است."
+            )
+
+        file_id = uuid.uuid4().hex
+
+        temp_path = PROFILE_IMAGE_DIR / (file_id + ".upload")
+        processed_path = PROFILE_IMAGE_DIR / (file_id + ".tmp")
+        final_path = PROFILE_IMAGE_DIR / (file_id + ".jpg")
+
+        file_size = 0
+
+        with temp_path.open("wb") as destination:
+
+            while True:
+
+                chunk = await upload.read(1024 * 1024)
+
+                if not chunk:
+                    break
+
+                file_size += len(chunk)
+
+                if file_size > MAX_PROFILE_IMAGE_SIZE:
+
+                    raise HTTPException(
+                        status_code=413,
+                        detail="حجم تصویر نباید بیشتر از ۵ مگابایت باشد."
+                    )
+
+                destination.write(chunk)
+
+        if file_size == 0:
+
+            raise HTTPException(
+                status_code=400,
+                detail="فایل انتخاب‌شده خالی است."
+            )
+
+        # بررسی واقعی فرمت تصویر
+        with Image.open(temp_path) as image:
+
+            if image.format not in {"JPEG", "PNG", "WEBP"}:
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="فقط تصاویر JPEG، PNG و WebP مجاز هستند."
+                )
+
+            if (
+                image.width <= 0
+                or image.height <= 0
+                or image.width * image.height > MAX_PROFILE_IMAGE_PIXELS
+            ):
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="ابعاد تصویر بیش از حد مجاز است."
+                )
+
+            image.verify()
+
+        # باز کردن مجدد تصویر و پردازش آن
+        with Image.open(temp_path) as image:
+
+            image = ImageOps.exif_transpose(image)
+
+            image.thumbnail(
+                (512, 512),
+                Image.Resampling.LANCZOS
+            )
+
+            if image.mode in ("RGBA", "LA"):
+
+                rgba_image = image.convert("RGBA")
+
+                background = Image.new(
+                    "RGB",
+                    rgba_image.size,
+                    (255, 255, 255)
+                )
+
+                background.paste(
+                    rgba_image,
+                    mask=rgba_image.getchannel("A")
+                )
+
+                image = background
+
+            else:
+
+                image = image.convert("RGB")
+
+            image.save(
+                processed_path,
+                format="JPEG",
+                quality=88,
+                optimize=True
+            )
+
+        # انتقال فایل پردازش‌شده به مسیر نهایی
+        os.replace(processed_path, final_path)
+
+        old_image = await asyncio.to_thread(
+            get_user_profile_image,
+            user_id
+        )
+
+        updated = await asyncio.to_thread(
+            update_user_profile_image,
+            user_id,
+            final_path.name
+        )
+
+        if not updated:
+
+            raise HTTPException(
+                status_code=500,
+                detail="ثبت تصویر پروفایل در دیتابیس ناموفق بود."
+            )
+
+        saved_to_database = True
+
+        # حذف تصویر قبلی پس از ثبت موفق تصویر جدید
+        if old_image:
+
+            old_path = (
+                PROFILE_IMAGE_DIR / Path(old_image).name
+            ).resolve()
+
+            if old_path.parent == PROFILE_IMAGE_DIR.resolve():
+
+                if old_path.exists() and old_path != final_path:
+                    old_path.unlink()
+
+        return {
+            "success": True,
+            "profile_image_url": f"/profile/image/{user_id}",
+            "message": "تصویر پروفایل با موفقیت ذخیره شد."
+        }
+
+    except HTTPException:
+
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
+
+        if processed_path and processed_path.exists():
+            processed_path.unlink()
+
+        if (
+            not saved_to_database
+            and final_path
+            and final_path.exists()
+        ):
+            final_path.unlink()
+
+        raise
+
+    except (
+        UnidentifiedImageError,
+        OSError,
+        Image.DecompressionBombError,
+        ValueError
+    ) as error:
+
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
+
+        if processed_path and processed_path.exists():
+            processed_path.unlink()
+
+        if (
+            not saved_to_database
+            and final_path
+            and final_path.exists()
+        ):
+            final_path.unlink()
+
+        print("خطای پردازش تصویر پروفایل:", error)
+
+        raise HTTPException(
+            status_code=400,
+            detail="فایل انتخاب‌شده تصویر معتبر یا قابل پردازش نیست."
+        )
+
+    except Exception as error:
+
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
+
+        if processed_path and processed_path.exists():
+            processed_path.unlink()
+
+        if (
+            not saved_to_database
+            and final_path
+            and final_path.exists()
+        ):
+            final_path.unlink()
+
+        print("خطای بارگذاری تصویر پروفایل:", error)
+
+        raise HTTPException(
+            status_code=500,
+            detail="در ذخیره تصویر پروفایل خطایی رخ داد."
+        )
+
+    finally:
+
+        await upload.close()
+
+
+@app.get("/profile/image/{target_user_id}")
+async def get_profile_image(
+    target_user_id: int,
+    request: Request
+):
+
+    user_id = request.session.get("user_id")
+    username = request.session.get("username")
+
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or not isinstance(username, str)
+        or not username
+    ):
+
+        raise HTTPException(
+            status_code=401,
+            detail="برای مشاهده تصویر باید وارد حساب کاربری شوید."
+        )
+
+    current_user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if current_user is None or current_user["id"] != user_id:
+
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="نشست کاربر معتبر نیست."
+        )
+
+    image_name = await asyncio.to_thread(
+        get_user_profile_image,
+        target_user_id
+    )
+
+    if not image_name:
+
+        raise HTTPException(
+            status_code=404,
+            detail="تصویر پروفایل پیدا نشد."
+        )
+
+    image_path = (
+        PROFILE_IMAGE_DIR / Path(image_name).name
+    ).resolve()
+
+    if image_path.parent != PROFILE_IMAGE_DIR.resolve():
+
+        raise HTTPException(
+            status_code=400,
+            detail="مسیر تصویر معتبر نیست."
+        )
+
+    if not image_path.is_file():
+
+        raise HTTPException(
+            status_code=404,
+            detail="فایل تصویر پیدا نشد."
+        )
+
+    return FileResponse(
+        image_path,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-cache"
+        }
+    )
+
+
+# تغییر نام نمایشی پروفایل
+# ==========================================
+
+@app.put("/profile")
+async def update_profile(
+    data: UpdateProfileData,
+    request: Request
+):
+
+    user_id = request.session.get("user_id")
+    username = request.session.get("username")
+
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or not isinstance(username, str)
+        or not username
+    ):
+
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="برای تغییر پروفایل ابتدا وارد حساب کاربری شوید."
+        )
+
+    full_name = data.full_name.strip()
+
+    if len(full_name) < 2:
+
+        raise HTTPException(
+            status_code=400,
+            detail="نام نمایشی باید حداقل دو نویسه داشته باشد."
+        )
+
+    user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if user is None or user["id"] != user_id:
+
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="حساب کاربری معتبر نیست."
+        )
+
+    updated = await asyncio.to_thread(
+        update_user_full_name,
+        user_id,
+        full_name
+    )
+
+    if not updated:
+
+        raise HTTPException(
+            status_code=500,
+            detail="ذخیره نام نمایشی انجام نشد."
+        )
+
+    request.session["full_name"] = full_name
+
+    return {
+        "message": "نام نمایشی با موفقیت تغییر کرد.",
+        "user_id": user_id,
+        "username": user["username"],
+        "full_name": full_name
+    }
+
+
+# ==========================================
+# ==========================================
+# تغییر رمز عبور پروفایل
+# ==========================================
+
+@app.put("/profile/password")
+async def change_profile_password(
+    data: ChangePasswordData,
+    request: Request
+):
+
+    user_id = request.session.get("user_id")
+    username = request.session.get("username")
+
+    # بررسی اعتبار نشست کاربر
+
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or not isinstance(username, str)
+        or not username
+    ):
+
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="برای تغییر رمز ابتدا وارد حساب کاربری شوید."
+        )
+
+    # محدودیت تلاش برای تغییر رمز
+
+    client_ip = get_client_ip(request)
+
+    if check_rate_limit(
+        f"change-password:{user_id}:{client_ip}",
+        5,
+        900
+    ):
+
+        raise HTTPException(
+            status_code=429,
+            detail="تعداد تلاش‌ها بیش از حد مجاز است. کمی بعد دوباره تلاش کنید."
+        )
+
+    # دریافت اطلاعات کاربر از دیتابیس
+
+    user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if user is None or user["id"] != user_id:
+
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="حساب کاربری معتبر نیست."
+        )
+
+    # بررسی رمز فعلی
+
+    password_is_valid = await asyncio.to_thread(
+        verify_password,
+        data.current_password,
+        user["password_hash"]
+    )
+
+    if not password_is_valid:
+
+        raise HTTPException(
+            status_code=400,
+            detail="رمز عبور فعلی اشتباه است."
+        )
+
+    # جلوگیری از انتخاب مجدد رمز فعلی
+
+    same_password = await asyncio.to_thread(
+        verify_password,
+        data.new_password,
+        user["password_hash"]
+    )
+
+    if same_password:
+
+        raise HTTPException(
+            status_code=400,
+            detail="رمز جدید باید با رمز فعلی متفاوت باشد."
+        )
+
+    # هش کردن رمز جدید
+
+    new_password_hash = await asyncio.to_thread(
+        hash_password,
+        data.new_password
+    )
+
+    # ذخیره هش جدید در دیتابیس
+
+    updated = await asyncio.to_thread(
+        update_user_password_hash,
+        user_id,
+        new_password_hash
+    )
+
+    if not updated:
+
+        raise HTTPException(
+            status_code=500,
+            detail="ذخیره رمز جدید انجام نشد."
+        )
+
+    return {
+        "message": "رمز عبور با موفقیت تغییر کرد."
+    }
+
+
 # APIهای مدیریت اعلان‌ها
 # ==========================================
 
@@ -973,7 +1582,10 @@ async def upload_attachment(
             ".png": "image/png",
             ".webp": "image/webp",
             ".pdf": "application/pdf",
-            ".txt": "text/plain"
+            ".txt": "text/plain",
+            ".webm": "audio/webm",
+            ".ogg": "audio/ogg",
+            ".mp3": "audio/mpeg"
         }
 
         expected_mime = extension_to_mime.get(extension)
@@ -1019,7 +1631,7 @@ async def upload_attachment(
                 if file_size > MAX_FILE_SIZE:
                     raise HTTPException(
                         status_code=413,
-                        detail="حجم فایل بیشتر از ۱۰ مگابایت است."
+                        detail="حجم فایل بیشتر از ۶۰ مگابایت است."
                     )
 
                 if len(file_header) < 12:
@@ -1066,11 +1678,49 @@ async def upload_attachment(
             except UnicodeDecodeError:
                 valid_signature = False
 
+        elif expected_mime == "audio/webm":
+            valid_signature = file_header.startswith(
+                b"\x1a\x45\xdf\xa3"
+            )
+
+        elif expected_mime == "audio/ogg":
+            valid_signature = file_header.startswith(b"OggS")
+
+        elif expected_mime == "audio/mpeg":
+            valid_signature = (
+                file_header.startswith(b"ID3")
+                or (
+                    len(file_header) >= 2
+                    and file_header[0] == 0xFF
+                    and (file_header[1] & 0xE0) == 0xE0
+                )
+            )
+
         if not valid_signature:
             raise HTTPException(
                 status_code=400,
                 detail="محتوای واقعی فایل با نوع اعلام‌شده مطابقت ندارد."
             )
+
+        is_voice_message = expected_mime in {
+            "audio/webm",
+            "audio/ogg",
+            "audio/mpeg"
+        }
+
+        message_content = (
+            "[voice_message]" if is_voice_message else "[attachment]"
+        )
+
+        notification_type = (
+            "voice_message" if is_voice_message else "attachment"
+        )
+
+        notification_preview = (
+            "پیام صوتی"
+            if is_voice_message
+            else f"فایل پیوست: {original_name}"
+        )
 
         # انتقال فایل موقت به محل نهایی
         os.replace(
@@ -1083,7 +1733,7 @@ async def upload_attachment(
             save_message_with_attachment,
             user_id,
             conversation_id,
-            "[attachment]",
+            message_content,
             original_name,
             stored_name,
             expected_mime,
@@ -1119,8 +1769,13 @@ async def upload_attachment(
             "sender_id": user_id,
             "username": username,
             "full_name": user["full_name"],
+            "profile_image_url": (
+                f"/profile/image/{user_id}"
+                if user.get("profile_image")
+                else None
+            ),
             "conversation_id": conversation_id,
-            "content": "[attachment]",
+            "content": message_content,
             "created_at": created_at,
             "attachments": [attachment_data],
             **reply_preview
@@ -1160,8 +1815,8 @@ async def upload_attachment(
                     user_id,
                     conversation_id,
                     message_id,
-                    "attachment",
-                    f"فایل پیوست: {original_name}",
+                    notification_type,
+                    notification_preview,
                     username,
                     user["full_name"]
                 )
@@ -1314,7 +1969,16 @@ async def download_attachment(
     return FileResponse(
         path=file_path,
         media_type=attachment["mime_type"],
-        filename=attachment["original_name"]
+        filename=attachment["original_name"],
+        content_disposition_type=(
+            "inline"
+            if attachment["mime_type"] in {
+                "audio/webm",
+                "audio/ogg",
+                "audio/mpeg"
+            }
+            else "attachment"
+        )
     )
 
 
@@ -1531,6 +2195,12 @@ async def send_online_users():
 
             "full_name": user["full_name"],
 
+            "profile_image_url": (
+                f"/profile/image/{user['id']}"
+                if user.get("profile_image")
+                else None
+            ),
+
             "is_online": (
                 user["username"] in online_usernames
             ),
@@ -1737,6 +2407,12 @@ async def send_message_history(
             messages_data.append({
 
                 **message,
+
+                "profile_image_url": (
+                    f"/profile/image/{message['sender_id']}"
+                    if message.get("profile_image")
+                    else None
+                ),
 
                 "created_at": message[
                     "created_at"
@@ -3191,6 +3867,11 @@ async def websocket_endpoint(websocket: WebSocket):
                     "sender_id": user_id,
                     "username": username,
                     "full_name": user["full_name"],
+                    "profile_image_url": (
+                        f"/profile/image/{user_id}"
+                        if user.get("profile_image")
+                        else None
+                    ),
                     "conversation_id": conversation_id,
                     "conversation_type": "group",
                     "title": conversation_info["title"],
@@ -3436,6 +4117,12 @@ async def websocket_endpoint(websocket: WebSocket):
                 "username": username,
 
                 "full_name": user["full_name"],
+
+                "profile_image_url": (
+                    f"/profile/image/{sender_id}"
+                    if user.get("profile_image")
+                    else None
+                ),
 
                 "conversation_id": conversation_id,
 
