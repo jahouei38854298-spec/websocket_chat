@@ -11,7 +11,11 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from datetime import datetime
 from contextlib import asynccontextmanager
 
-from dotenv import load_dotenv
+from config import (
+    COOKIE_SECURE,
+    FRONTEND_ORIGIN,
+    SESSION_SECRET_KEY,
+)
 
 from logging_config import setup_logging
 
@@ -85,28 +89,10 @@ from database import (
 
 
 # ==========================================
-# 1. بارگذاری تنظیمات محیطی
+# 1. بارگذاری تنظیمات مرکزی و Logging
 # ==========================================
 
-load_dotenv()
-
 logger = setup_logging()
-
-SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY")
-
-if not SESSION_SECRET_KEY or len(SESSION_SECRET_KEY) < 32:
-    raise RuntimeError(
-        "SESSION_SECRET_KEY must contain at least 32 characters"
-    )
-
-FRONTEND_ORIGIN = os.getenv(
-    "FRONTEND_ORIGIN",
-    "http://127.0.0.1:5500"
-).rstrip("/")
-
-COOKIE_SECURE = (
-    os.getenv("COOKIE_SECURE", "false").lower() == "true"
-)
 
 # محدودکننده درخواست‌ها در حافظه
 RATE_LIMIT_BUCKETS = {}
