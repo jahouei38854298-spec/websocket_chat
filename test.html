@@ -478,11 +478,19 @@
 
         // آدرس سرور FastAPI
 
-        const API_URL = "http://127.0.0.1:8002";
+        const IS_LOCAL_DEVELOPMENT = window.location.port === "5500";
 
-        // آدرس WebSocket
+        const API_URL = IS_LOCAL_DEVELOPMENT
+            ? "http://127.0.0.1:8002"
+            : window.location.origin;
 
-        const WS_URL = "ws://127.0.0.1:8002/ws";
+        const WS_URL = IS_LOCAL_DEVELOPMENT
+            ? "ws://127.0.0.1:8002/ws"
+            : (
+                window.location.protocol === "https:"
+                    ? "wss://"
+                    : "ws://"
+            ) + window.location.host + "/ws";
 
 
         // متغیر اتصال WebSocket
