@@ -41,3 +41,6 @@ uploads/
 # Project backups
 backups/
 *.backup_stage*
+
+# Application logs
+logs/

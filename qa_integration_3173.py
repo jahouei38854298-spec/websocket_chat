@@ -252,6 +252,7 @@ async def main():
         await ws_a1.send(json.dumps({
             "target": user_b,
             "message": text_1,
+            "client_message_id": str(uuid.uuid4()),
         }))
 
         event_b1 = await receive_event(
@@ -311,6 +312,7 @@ async def main():
             await ws_a2.send(json.dumps({
                 "target": user_b,
                 "message": "QA_MULTI_3173_AFTER_CLOSE_" + suffix,
+                "client_message_id": str(uuid.uuid4()),
             }))
 
             event_b2 = await receive_event(
