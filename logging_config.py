@@ -1,8 +1,9 @@
 import logging
-import os
 
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+from config import LOG_LEVEL
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -14,21 +15,7 @@ def setup_logging():
 
     logger = logging.getLogger("websocket_chat")
 
-    log_level_name = os.getenv(
-        "LOG_LEVEL",
-        "INFO"
-    ).upper()
-
-    log_level = getattr(
-        logging,
-        log_level_name,
-        None
-    )
-
-    if not isinstance(log_level, int):
-        log_level = logging.INFO
-
-    logger.setLevel(log_level)
+    logger.setLevel(getattr(logging, LOG_LEVEL))
     logger.propagate = False
 
     # فقط یک بار Handlerها ساخته و ثبت شوند

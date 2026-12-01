@@ -1,39 +1,16 @@
 
-import os
-
 import pymysql
-from dotenv import load_dotenv
 
-
-# بارگذاری اطلاعات فایل .env
-load_dotenv()
-
-
-# دریافت تنظیمات اتصال به MySQL
-DB_HOST = os.getenv("DB_HOST", "localhost")
-DB_PORT = int(os.getenv("DB_PORT", 3306))
-DB_NAME = os.getenv("DB_NAME")
-DB_USER = os.getenv("DB_USER")
-DB_PASSWORD = os.getenv("DB_PASSWORD")
-
-# محدودیت زمانی اتصال به دیتابیس
-DB_CONNECT_TIMEOUT = int(os.getenv("DB_CONNECT_TIMEOUT", "10"))
-DB_READ_TIMEOUT = int(os.getenv("DB_READ_TIMEOUT", "60"))
-DB_WRITE_TIMEOUT = int(os.getenv("DB_WRITE_TIMEOUT", "60"))
-
-if any(value <= 0 for value in (
+from config import (
+    DB_HOST,
+    DB_PORT,
+    DB_NAME,
+    DB_USER,
+    DB_PASSWORD,
     DB_CONNECT_TIMEOUT,
     DB_READ_TIMEOUT,
-    DB_WRITE_TIMEOUT
-)):
-    raise RuntimeError("Database timeout values must be positive.")
-
-
-# بررسی تنظیمات ضروری دیتابیس
-if not all([DB_NAME, DB_USER, DB_PASSWORD]):
-    raise RuntimeError(
-        "Database environment variables are not configured."
-    )
+    DB_WRITE_TIMEOUT,
+)
 
 
 # ایجاد اتصال به دیتابیس
