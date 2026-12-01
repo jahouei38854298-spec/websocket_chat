@@ -489,10 +489,186 @@
 
         let socket = null;
 
+        // مدیریت اتصال مجدد خودکار
+        let reconnectTimer = null;
+        let reconnectAttempts = 0;
+        let manualDisconnect = true;
+        let connectionAttemptInProgress = false;
+
+        // شناسه نسل اتصال برای بی‌اثر کردن درخواست‌های قدیمی
+        let connectionGeneration = 0;
+        let reconnectStabilityTimer = null;
+
+        // حداکثر فاصله تلاش مجدد (میلی‌ثانیه)
+        const RECONNECT_MAX_DELAY = 30000;
+
 
         // اطلاعات کاربر واردشده
 
         let currentUser = null;
+
+        // صف پایدار پیام‌های ارسال‌نشده یا تأییدنشده
+        let pendingOutgoingMessages = [];
+        let pendingQueueUserId = null;
+
+
+        // کلید اختصاصی صف برای هر کاربر
+        function getPendingQueueStorageKey(userId) {
+
+            return "websocket_chat_pending_messages_" + String(userId);
+
+        }
+
+
+        // بارگذاری صف کاربر فعلی
+        function loadPendingOutgoingMessages() {
+
+            if (!currentUser || !currentUser.user_id) {
+                pendingOutgoingMessages = [];
+                pendingQueueUserId = null;
+                return;
+            }
+
+            const userId = String(currentUser.user_id);
+
+            if (pendingQueueUserId === userId) {
+                return;
+            }
+
+            pendingQueueUserId = userId;
+            pendingOutgoingMessages = [];
+
+            try {
+
+                const saved = localStorage.getItem(
+                    getPendingQueueStorageKey(userId)
+                );
+
+                if (saved) {
+
+                    const parsed = JSON.parse(saved);
+
+                    if (Array.isArray(parsed)) {
+                        pendingOutgoingMessages = parsed.filter(
+                            item =>
+                                item &&
+                                typeof item.client_message_id === "string" &&
+                                typeof item.message === "string"
+                        );
+                    }
+
+                }
+
+            } catch (error) {
+
+                console.error(
+                    "خطا در بارگذاری صف پیام‌ها:",
+                    error
+                );
+
+                pendingOutgoingMessages = [];
+
+            }
+
+        }
+
+
+        // ذخیره صف پیام‌ها در مرورگر
+        function persistPendingOutgoingMessages() {
+
+            if (!pendingQueueUserId) {
+                return false;
+            }
+
+            try {
+
+                localStorage.setItem(
+                    getPendingQueueStorageKey(pendingQueueUserId),
+                    JSON.stringify(pendingOutgoingMessages)
+                );
+
+                return true;
+
+            } catch (error) {
+
+                console.error(
+                    "خطا در ذخیره صف پیام‌ها:",
+                    error
+                );
+
+                return false;
+
+            }
+
+        }
+
+
+        // حذف پیام پس از دریافت تأیید سرور
+        function removePendingOutgoingMessage(clientMessageId) {
+
+            if (!clientMessageId) {
+                return;
+            }
+
+            const previousLength = pendingOutgoingMessages.length;
+
+            pendingOutgoingMessages =
+                pendingOutgoingMessages.filter(
+                    item =>
+                        item.client_message_id !== clientMessageId
+                );
+
+            if (
+                pendingOutgoingMessages.length !== previousLength
+            ) {
+                persistPendingOutgoingMessages();
+            }
+
+        }
+
+
+        // ارسال مجدد پیام‌های تأییدنشده
+        function resendPendingOutgoingMessages() {
+
+            if (
+                !socket ||
+                socket.readyState !== WebSocket.OPEN
+            ) {
+                return;
+            }
+
+            loadPendingOutgoingMessages();
+
+            pendingOutgoingMessages.forEach(function(messageData) {
+
+                if (
+                    !socket ||
+                    socket.readyState !== WebSocket.OPEN
+                ) {
+                    return;
+                }
+
+                try {
+
+                    socket.send(JSON.stringify(messageData));
+
+                    console.log(
+                        "Pending message resent:",
+                        messageData.client_message_id
+                    );
+
+                } catch (error) {
+
+                    console.error(
+                        "خطا در ارسال مجدد پیام:",
+                        error
+                    );
+
+                }
+
+            });
+
+        }
 
 
         // شناسه گفت‌وگوی فعال
@@ -601,6 +777,19 @@
 
             const messagesBox =
                 document.getElementById("messages");
+
+            // جلوگیری از نمایش دوباره پیام با شناسه تکراری
+            if (message.id) {
+
+                const existingMessage = messagesBox.querySelector(
+                    '.message[data-message-id="' + String(message.id) + '"]'
+                );
+
+                if (existingMessage) {
+                    return;
+                }
+
+            }
 
             const div = document.createElement("div");
 
@@ -1516,6 +1705,8 @@
 
                 currentUser = await response.json();
 
+                loadPendingOutgoingMessages();
+
                 renderCurrentProfile();
 
                 return true;
@@ -1904,20 +2095,79 @@
         }
 
 
+        // زمان‌بندی اتصال مجدد خودکار
+
+        function scheduleReconnect() {
+
+            if (manualDisconnect || reconnectTimer !== null) {
+                return;
+            }
+
+            const delay = Math.min(
+                1000 * (2 ** reconnectAttempts),
+                RECONNECT_MAX_DELAY
+            );
+
+            reconnectAttempts++;
+
+            const delaySeconds = Math.ceil(delay / 1000);
+
+            setStatus(
+                "اتصال قطع شد؛ تلاش مجدد در "
+                + delaySeconds
+                + " ثانیه"
+            );
+
+            console.log(
+                "Reconnect attempt scheduled:",
+                reconnectAttempts,
+                "Delay:",
+                delay,
+                "ms"
+            );
+
+            reconnectTimer = setTimeout(function() {
+
+                reconnectTimer = null;
+
+                if (!manualDisconnect) {
+                    connect(true);
+                }
+
+            }, delay);
+
+        }
+
+
         // اتصال کاربر به WebSocket
 
-        async function connect() {
+        async function connect(isReconnect = false) {
+
+            if (connectionAttemptInProgress) {
+                return;
+            }
+
+            if (!isReconnect) {
+                manualDisconnect = false;
+                reconnectAttempts = 0;
+            }
 
             if (
                 socket &&
                 socket.readyState !== WebSocket.CLOSED
             ) {
 
-                alert("اتصال قبلاً برقرار شده است");
+                if (!isReconnect) {
+                    alert("اتصال قبلاً برقرار شده است");
+                }
 
                 return;
 
             }
+
+            connectionAttemptInProgress = true;
+
+            const attemptGeneration = ++connectionGeneration;
 
 
             try {
@@ -1933,9 +2183,27 @@
                 );
 
 
+                // اگر در زمان انتظار، اتصال لغو شده باشد
+                if (attemptGeneration !== connectionGeneration) {
+                    return;
+                }
+
+
                 if (!response.ok) {
 
-                    alert("ابتدا وارد حساب کاربری شوید");
+                    connectionAttemptInProgress = false;
+
+                    if (isReconnect) {
+
+                        manualDisconnect = true;
+
+                        setStatus("نشست کاربری معتبر نیست");
+
+                    } else {
+
+                        alert("ابتدا وارد حساب کاربری شوید");
+
+                    }
 
                     return;
 
@@ -1946,18 +2214,29 @@
 
                 const userData = await response.json();
 
+                // بررسی مجدد پس از دریافت اطلاعات کاربر
+                if (attemptGeneration !== connectionGeneration) {
+                    return;
+                }
+
                 // ذخیره اطلاعات کاربر
 
                 currentUser = userData;
 
+                loadPendingOutgoingMessages();
+
                 renderCurrentProfile();
 
 
-                // پاک کردن شناسه‌های رسید قبلی
+                // پاک کردن رسیدها فقط هنگام اتصال دستی
 
-                receivedMessages.clear();
+                if (!isReconnect) {
 
-                readSentMessages.clear();
+                    receivedMessages.clear();
+
+                    readSentMessages.clear();
+
+                }
 
 
                 // پاک کردن وضعیت تایپ قبلی
@@ -1969,35 +2248,76 @@
 
                 // ایجاد اتصال WebSocket
 
-                socket = new WebSocket(WS_URL);
+                const ws = new WebSocket(WS_URL);
+
+                socket = ws;
 
 
                 // هنگام برقراری اتصال
 
-                socket.onopen = function() {
+                ws.onopen = function() {
+
+                    if (socket !== ws) {
+                        return;
+                    }
+
+                    connectionAttemptInProgress = false;
+
+                    // شمارنده فقط پس از ۱۰ ثانیه اتصال پایدار صفر می‌شود
+                    if (reconnectStabilityTimer !== null) {
+                        clearTimeout(reconnectStabilityTimer);
+                    }
+
+                    reconnectStabilityTimer = setTimeout(function() {
+
+                        if (
+                            socket === ws &&
+                            ws.readyState === WebSocket.OPEN
+                        ) {
+                            reconnectAttempts = 0;
+                            console.log("Connection stable: reconnect counter reset");
+                        }
+
+                        reconnectStabilityTimer = null;
+
+                    }, 10000);
 
                     setStatus("اتصال برقرار شد");
+
+                    // ارسال مجدد پیام‌هایی که هنوز تأیید نشده‌اند
+                    resendPendingOutgoingMessages();
 
                     document.getElementById(
                         "connect-button"
                     ).disabled = true;
 
 
-                    // پاک کردن پیام‌های قبلی صفحه
+                    // پاک کردن صفحه فقط در اتصال اولیه
 
-                    document.getElementById(
-                        "messages"
-                    ).innerHTML = "";
+                    if (!isReconnect) {
 
+                        document.getElementById(
+                            "messages"
+                        ).innerHTML = "";
 
-                    addMessage("اتصال به پیام‌رسان برقرار شد");
+                        addMessage("اتصال به پیام‌رسان برقرار شد");
+
+                    } else {
+
+                        addMessage("اتصال مجدد برقرار شد");
+
+                    }
 
                 };
 
 
                 // دریافت اطلاعات از سرور
 
-                socket.onmessage = function(event) {
+                ws.onmessage = function(event) {
+
+                    if (socket !== ws) {
+                        return;
+                    }
 
                     let data;
 
@@ -2008,6 +2328,27 @@
                     } catch (error) {
 
                         addMessage(event.data);
+
+                        return;
+
+                    }
+
+
+                    // مدیریت خطای عملیات پیام
+
+                    if (data.type === "app_error") {
+
+                        if (data.client_message_id) {
+
+                            removePendingOutgoingMessage(
+                                data.client_message_id
+                            );
+
+                        }
+
+                        addMessage(
+                            data.message || "خطایی در پردازش پیام رخ داد."
+                        );
 
                         return;
 
@@ -2325,6 +2666,11 @@
 
                     else if (data.type === "message_sent") {
 
+                        // سرور پیام را تأیید کرده است
+                        removePendingOutgoingMessage(
+                            data.client_message_id
+                        );
+
                         if (data.conversation_id) {
                             currentConversationId = data.conversation_id;
                         }
@@ -2455,26 +2801,49 @@
 
                 // هنگام قطع اتصال
 
-                socket.onclose = function() {
+                ws.onclose = function() {
+
+                    if (socket !== ws) {
+                        return;
+                    }
+
+                    connectionAttemptInProgress = false;
+
+                    if (reconnectStabilityTimer !== null) {
+                        clearTimeout(reconnectStabilityTimer);
+                        reconnectStabilityTimer = null;
+                    }
+
+                    socket = null;
 
                     stopTyping();
 
                     clearTypingIndicator();
 
-                    setStatus("اتصال قطع شد");
-
                     document.getElementById(
                         "connect-button"
                     ).disabled = false;
 
-                    socket = null;
+                    if (manualDisconnect) {
+
+                        setStatus("اتصال قطع شد");
+
+                    } else {
+
+                        scheduleReconnect();
+
+                    }
 
                 };
 
 
                 // هنگام بروز خطای WebSocket
 
-                socket.onerror = function(error) {
+                ws.onerror = function(error) {
+
+                    if (socket !== ws) {
+                        return;
+                    }
 
                     console.error(
                         "خطای WebSocket:",
@@ -2488,9 +2857,24 @@
 
             } catch (error) {
 
+                // خطای درخواست قدیمی نباید وضعیت اتصال جدید را تغییر دهد
+                if (attemptGeneration !== connectionGeneration) {
+                    return;
+                }
+
+                connectionAttemptInProgress = false;
+
                 console.error("خطای اتصال:", error);
 
-                alert("ارتباط با سرور برقرار نشد");
+                if (isReconnect) {
+
+                    scheduleReconnect();
+
+                } else {
+
+                    alert("ارتباط با سرور برقرار نشد");
+
+                }
 
             }
 
@@ -2689,14 +3073,23 @@
             }
 
             if (
-                !socket
-                || socket.readyState !== WebSocket.OPEN
+                !socket ||
+                socket.readyState !== WebSocket.OPEN
             ) {
                 alert("اتصال به پیام‌رسان برقرار نیست.");
                 return;
             }
 
+            if (!currentUser || !currentUser.user_id) {
+                alert("اطلاعات کاربر در دسترس نیست.");
+                return;
+            }
+
+            loadPendingOutgoingMessages();
+
             let data;
+
+            const clientMessageId = crypto.randomUUID();
 
             if (currentConversationType === "group") {
 
@@ -2708,7 +3101,8 @@
                 data = {
                     type: "group_message",
                     conversation_id: currentConversationId,
-                    message: message
+                    message: message,
+                    client_message_id: clientMessageId
                 };
 
             } else {
@@ -2720,8 +3114,24 @@
 
                 data = {
                     target: target,
-                    message: message
+                    message: message,
+                    client_message_id: clientMessageId
                 };
+
+            }
+
+            // ابتدا پیام را در صف پایدار ثبت می‌کنیم
+            pendingOutgoingMessages.push(data);
+
+            if (!persistPendingOutgoingMessages()) {
+
+                pendingOutgoingMessages.pop();
+
+                alert(
+                    "ذخیره پیام در صف ارسال ناموفق بود؛ پیام ارسال نشد."
+                );
+
+                return;
 
             }
 
@@ -2736,7 +3146,10 @@
             } catch (error) {
 
                 console.error("خطا در ارسال پیام:", error);
-                alert("ارسال پیام با خطا مواجه شد.");
+
+                alert(
+                    "ارسال پیام با مشکل مواجه شد؛ پیام در صف باقی ماند."
+                );
 
             }
 
@@ -3444,6 +3857,31 @@
 
         function disconnect() {
 
+            // توقف اتصال مجدد خودکار
+
+            manualDisconnect = true;
+
+            // بی‌اعتبار کردن درخواست‌های اتصال در حال اجرا
+            connectionGeneration++;
+
+            reconnectAttempts = 0;
+
+            connectionAttemptInProgress = false;
+
+            if (reconnectStabilityTimer !== null) {
+                clearTimeout(reconnectStabilityTimer);
+                reconnectStabilityTimer = null;
+            }
+
+            if (reconnectTimer !== null) {
+
+                clearTimeout(reconnectTimer);
+
+                reconnectTimer = null;
+
+            }
+
+
             // توقف وضعیت تایپ
 
             stopTyping();
@@ -3455,9 +3893,11 @@
 
             if (socket) {
 
-                socket.close();
+                const oldSocket = socket;
 
                 socket = null;
+
+                oldSocket.close();
 
             }
 
@@ -3523,6 +3963,29 @@
                 "messages"
             ).innerHTML = "";
 
+
+            // پاک کردن صف پیام‌های حسابی که از آن خارج می‌شویم
+            if (currentUser && currentUser.user_id) {
+
+                try {
+
+                    localStorage.removeItem(
+                        getPendingQueueStorageKey(currentUser.user_id)
+                    );
+
+                } catch (error) {
+
+                    console.error(
+                        "خطا در پاک کردن صف پیام‌ها:",
+                        error
+                    );
+
+                }
+
+            }
+
+            pendingOutgoingMessages = [];
+            pendingQueueUserId = null;
 
             // پاک کردن اطلاعات کاربر
 

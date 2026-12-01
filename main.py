@@ -3851,6 +3851,18 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 conversation_id = data.get("conversation_id")
                 message_text = data.get("message")
+                client_message_id = data.get("client_message_id")
+
+                try:
+                    client_message_id = str(
+                        uuid.UUID(client_message_id)
+                    )
+                except (ValueError, TypeError, AttributeError):
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": "شناسه یکتای پیام معتبر نیست."
+                    }, ensure_ascii=False))
+                    continue
 
                 if (
                     not isinstance(conversation_id, int)
@@ -3862,7 +3874,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.send_text(
                         json.dumps({
                             "type": "app_error",
-                            "message": "اطلاعات پیام گروهی معتبر نیست."
+                            "message": "اطلاعات پیام گروهی معتبر نیست.",
+                            "client_message_id": client_message_id
                         }, ensure_ascii=False)
                     )
 
@@ -3875,7 +3888,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.send_text(
                         json.dumps({
                             "type": "app_error",
-                            "message": "متن پیام خالی یا بیش از حد طولانی است."
+                            "message": "متن پیام خالی یا بیش از حد طولانی است.",
+                            "client_message_id": client_message_id
                         }, ensure_ascii=False)
                     )
 
@@ -3894,7 +3908,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.send_text(
                         json.dumps({
                             "type": "app_error",
-                            "message": "گروه موردنظر پیدا نشد."
+                            "message": "گروه موردنظر پیدا نشد.",
+                            "client_message_id": client_message_id
                         }, ensure_ascii=False)
                     )
 
@@ -3911,7 +3926,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.send_text(
                         json.dumps({
                             "type": "app_error",
-                            "message": "شما عضو این گروه نیستید."
+                            "message": "شما عضو این گروه نیستید.",
+                            "client_message_id": client_message_id
                         }, ensure_ascii=False)
                     )
 
@@ -3929,22 +3945,25 @@ async def websocket_endpoint(websocket: WebSocket):
                 ):
                     await websocket.send_text(json.dumps({
                         "type": "app_error",
-                        "message": "شناسه پیام مرجع معتبر نیست."
+                        "message": "شناسه پیام مرجع معتبر نیست.",
+                        "client_message_id": client_message_id
                     }, ensure_ascii=False))
                     continue
 
                 try:
-                    message_id = await asyncio.to_thread(
+                    message_id, is_duplicate = await asyncio.to_thread(
                         save_message,
                         user_id,
                         conversation_id,
                         message_text,
-                        reply_to_message_id
+                        reply_to_message_id,
+                        client_message_id
                     )
                 except ValueError as exc:
                     await websocket.send_text(json.dumps({
                         "type": "app_error",
-                        "message": str(exc)
+                        "message": str(exc),
+                        "client_message_id": client_message_id
                     }, ensure_ascii=False))
                     continue
 
@@ -3958,6 +3977,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                     "type": "new_message",
                     "id": message_id,
+                    "client_message_id": client_message_id,
                     "sender_id": user_id,
                     "username": username,
                     "full_name": user["full_name"],
@@ -3977,6 +3997,15 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 sender_data = group_message_data.copy()
                 sender_data["type"] = "message_sent"
+
+                if is_duplicate:
+                    await websocket.send_text(
+                        json.dumps(sender_data, ensure_ascii=False)
+                    )
+                    print(
+                        f"درخواست تکراری پیام گروهی شناسایی شد: {message_id}"
+                    )
+                    continue
 
                 await send_to_user(
                     username,
@@ -4040,6 +4069,19 @@ async def websocket_endpoint(websocket: WebSocket):
                 "message"
             )
 
+            client_message_id = data.get("client_message_id")
+
+            try:
+                client_message_id = str(
+                    uuid.UUID(client_message_id)
+                )
+            except (ValueError, TypeError, AttributeError):
+                await websocket.send_text(json.dumps({
+                    "type": "app_error",
+                    "message": "شناسه یکتای پیام معتبر نیست."
+                }, ensure_ascii=False))
+                continue
+
             reply_to_message_id = data.get("reply_to_message_id")
 
             # بررسی نوع اطلاعات
@@ -4057,9 +4099,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 )
             ):
 
-                await websocket.send_text(
-                    "اطلاعات پیام نامعتبر است."
-                )
+                await websocket.send_text(json.dumps({
+                    "type": "app_error",
+                    "message": "اطلاعات پیام نامعتبر است.",
+                    "client_message_id": client_message_id
+                }, ensure_ascii=False))
 
                 continue
 
@@ -4069,9 +4113,11 @@ async def websocket_endpoint(websocket: WebSocket):
 
             if len(message_text) > 5000:
 
-                await websocket.send_text(
-                    "حداکثر طول پیام ۵۰۰۰ کاراکتر است."
-                )
+                await websocket.send_text(json.dumps({
+                    "type": "app_error",
+                    "message": "حداکثر طول پیام ۵۰۰۰ کاراکتر است.",
+                    "client_message_id": client_message_id
+                }, ensure_ascii=False))
 
                 continue
 
@@ -4082,9 +4128,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 or not message_text
             ):
 
-                await websocket.send_text(
-                    "نام کاربری مقصد و متن پیام الزامی است."
-                )
+                await websocket.send_text(json.dumps({
+                    "type": "app_error",
+                    "message": "نام کاربری مقصد و متن پیام الزامی است.",
+                    "client_message_id": client_message_id
+                }, ensure_ascii=False))
 
                 continue
 
@@ -4092,9 +4140,11 @@ async def websocket_endpoint(websocket: WebSocket):
 
             if target_username == username:
 
-                await websocket.send_text(
-                    "نمی‌توانی به خودت پیام بدهی."
-                )
+                await websocket.send_text(json.dumps({
+                    "type": "app_error",
+                    "message": "نمی‌توانی به خودت پیام بدهی.",
+                    "client_message_id": client_message_id
+                }, ensure_ascii=False))
 
                 continue
 
@@ -4114,17 +4164,21 @@ async def websocket_endpoint(websocket: WebSocket):
 
             if sender_id is None:
 
-                await websocket.send_text(
-                    "کاربر فرستنده در دیتابیس وجود ندارد."
-                )
+                await websocket.send_text(json.dumps({
+                    "type": "app_error",
+                    "message": "کاربر فرستنده در دیتابیس وجود ندارد.",
+                    "client_message_id": client_message_id
+                }, ensure_ascii=False))
 
                 continue
 
             if target_id is None:
 
-                await websocket.send_text(
-                    "کاربر مقصد در دیتابیس وجود ندارد."
-                )
+                await websocket.send_text(json.dumps({
+                    "type": "app_error",
+                    "message": "کاربر مقصد در دیتابیس وجود ندارد.",
+                    "client_message_id": client_message_id
+                }, ensure_ascii=False))
 
                 continue
 
@@ -4162,27 +4216,31 @@ async def websocket_endpoint(websocket: WebSocket):
                 or not target_member
             ):
 
-                await websocket.send_text(
-                    "عضویت کاربران در گفت‌وگو تأیید نشد."
-                )
+                await websocket.send_text(json.dumps({
+                    "type": "app_error",
+                    "message": "عضویت کاربران در گفت‌وگو تأیید نشد.",
+                    "client_message_id": client_message_id
+                }, ensure_ascii=False))
 
                 continue
 
             # ذخیره پیام در دیتابیس
 
             try:
-                message_id = await asyncio.to_thread(
+                message_id, is_duplicate = await asyncio.to_thread(
                     save_message,
                     sender_id,
                     conversation_id,
                     message_text,
-                    reply_to_message_id
+                    reply_to_message_id,
+                    client_message_id
                 )
             except ValueError as exc:
                 await websocket.send_text(
                     json.dumps({
                         "type": "app_error",
-                        "message": str(exc)
+                        "message": str(exc),
+                        "client_message_id": client_message_id
                     }, ensure_ascii=False)
                 )
                 continue
@@ -4205,6 +4263,8 @@ async def websocket_endpoint(websocket: WebSocket):
                 "type": "new_message",
 
                 "id": message_id,
+
+                "client_message_id": client_message_id,
 
                 "sender_id": sender_id,
 
@@ -4233,6 +4293,18 @@ async def websocket_endpoint(websocket: WebSocket):
             sender_message_data = message_data.copy()
 
             sender_message_data["type"] = "message_sent"
+
+            if is_duplicate:
+                await websocket.send_text(
+                    json.dumps(
+                        sender_message_data,
+                        ensure_ascii=False
+                    )
+                )
+                print(
+                    f"درخواست تکراری پیام خصوصی شناسایی شد: {message_id}"
+                )
+                continue
 
             # ارسال پیام به تمام اتصال‌های فرستنده به جز تب مبدأ
 

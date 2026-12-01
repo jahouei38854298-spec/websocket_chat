@@ -593,13 +593,15 @@ def save_message(
     sender_id,
     conversation_id,
     content,
-    reply_to_message_id=None
+    reply_to_message_id=None,
+    client_message_id=None
 ):
+    if not client_message_id:
+        raise ValueError("شناسه یکتای پیام الزامی است.")
 
     connection = get_connection()
 
     try:
-
         with connection.cursor() as cursor:
 
             validate_reply_target(
@@ -608,48 +610,84 @@ def save_message(
                 reply_to_message_id
             )
 
-            cursor.execute(
-                """
-                INSERT INTO messages
-                (
-                    sender_id,
-                    conversation_id,
-                    content,
-                    reply_to_message_id,
-                    expires_at
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO messages
+                    (
+                        sender_id,
+                        conversation_id,
+                        content,
+                        reply_to_message_id,
+                        expires_at,
+                        client_message_id
+                    )
+                    VALUES (
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        DATE_ADD(NOW(), INTERVAL 24 HOUR),
+                        %s
+                    )
+                    """,
+                    (
+                        sender_id,
+                        conversation_id,
+                        content,
+                        reply_to_message_id,
+                        client_message_id
+                    )
                 )
-                VALUES (
-                    %s,
-                    %s,
-                    %s,
-                    %s,
-                    DATE_ADD(NOW(), INTERVAL 24 HOUR)
-                )
-                """,
-                (
-                    sender_id,
-                    conversation_id,
-                    content,
-                    reply_to_message_id
-                )
-            )
 
-            connection.commit()
+                connection.commit()
 
-            return cursor.lastrowid
+                return cursor.lastrowid, False
+
+            except pymysql.err.IntegrityError as exc:
+
+                connection.rollback()
+
+                if not exc.args or exc.args[0] != 1062:
+                    raise
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        conversation_id,
+                        content,
+                        reply_to_message_id
+                    FROM messages
+                    WHERE sender_id = %s
+                      AND client_message_id = %s
+                    """,
+                    (sender_id, client_message_id)
+                )
+
+                existing = cursor.fetchone()
+
+                if existing is None:
+                    raise
+
+                if (
+                    existing[1] != conversation_id
+                    or existing[2] != content
+                    or existing[3] != reply_to_message_id
+                ):
+                    raise ValueError(
+                        "شناسه پیام قبلاً برای محتوای دیگری استفاده شده است."
+                    )
+
+                return existing[0], True
 
     except Exception:
-
         connection.rollback()
-
         raise
 
     finally:
-
         connection.close()
 
-
-# ویرایش پیام توسط فرستنده اصلی
 def edit_message(message_id, sender_id, conversation_id, new_content):
 
     connection = get_connection()
