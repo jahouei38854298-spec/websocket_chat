@@ -13,6 +13,8 @@ from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 
+from logging_config import setup_logging
+
 from fastapi import (
     FastAPI,
     HTTPException,
@@ -87,6 +89,8 @@ from database import (
 # ==========================================
 
 load_dotenv()
+
+logger = setup_logging()
 
 SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY")
 
@@ -171,6 +175,23 @@ UPLOAD_DIR.mkdir(
 
 PROFILE_IMAGE_DIR = UPLOAD_DIR / "profile_images"
 PROFILE_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def safe_remove_file(file_path, context):
+
+    if file_path is None:
+        return False
+
+    try:
+        Path(file_path).unlink(missing_ok=True)
+        return True
+
+    except OSError as error:
+        logger.exception(
+            "File cleanup failed (%s)",
+            context
+        )
+        return False
 
 MAX_PROFILE_IMAGE_SIZE = 5 * 1024 * 1024
 MAX_PROFILE_IMAGE_PIXELS = 20_000_000
@@ -277,14 +298,13 @@ async def auto_delete_messages():
 
                     except Exception as db_error:
 
-                        print(
-                            "خطا در ثبت وضعیت Job حذف فایل:",
-                            db_error
+                        logger.exception(
+                            "Failed to update attachment cleanup job status"
                         )
 
-                    print(
-                        f"خطا در Cleanup فایل {stored_name}:",
-                        error
+                    logger.exception(
+                        "Attachment cleanup failed (job_id=%s)",
+                        job_id
                     )
 
             if deleted_count > 0 or deleted_files > 0:
@@ -297,9 +317,8 @@ async def auto_delete_messages():
 
         except Exception as error:
 
-            print(
-                "خطا در حذف خودکار پیام‌ها:",
-                error
+            logger.exception(
+                "Automatic message cleanup task failed"
             )
 
         await asyncio.sleep(30)
@@ -847,8 +866,11 @@ async def upload_profile_image(
 
             if old_path.parent == PROFILE_IMAGE_DIR.resolve():
 
-                if old_path.exists() and old_path != final_path:
-                    old_path.unlink()
+                if old_path != final_path:
+                    safe_remove_file(
+                        old_path,
+                        "تصویر پروفایل قبلی"
+                    )
 
         return {
             "success": True,
@@ -858,18 +880,21 @@ async def upload_profile_image(
 
     except HTTPException:
 
-        if temp_path and temp_path.exists():
-            temp_path.unlink()
+        safe_remove_file(
+            temp_path,
+            "فایل موقت تصویر پروفایل"
+        )
 
-        if processed_path and processed_path.exists():
-            processed_path.unlink()
+        safe_remove_file(
+            processed_path,
+            "تصویر پردازش‌شده پروفایل"
+        )
 
-        if (
-            not saved_to_database
-            and final_path
-            and final_path.exists()
-        ):
-            final_path.unlink()
+        if not saved_to_database:
+            safe_remove_file(
+                final_path,
+                "تصویر نهایی ثبت‌نشده پروفایل"
+            )
 
         raise
 
@@ -880,20 +905,26 @@ async def upload_profile_image(
         ValueError
     ) as error:
 
-        if temp_path and temp_path.exists():
-            temp_path.unlink()
+        safe_remove_file(
+            temp_path,
+            "فایل موقت تصویر پروفایل"
+        )
 
-        if processed_path and processed_path.exists():
-            processed_path.unlink()
+        safe_remove_file(
+            processed_path,
+            "تصویر پردازش‌شده پروفایل"
+        )
 
-        if (
-            not saved_to_database
-            and final_path
-            and final_path.exists()
-        ):
-            final_path.unlink()
+        if not saved_to_database:
+            safe_remove_file(
+                final_path,
+                "تصویر نهایی ثبت‌نشده پروفایل"
+            )
 
-        print("خطای پردازش تصویر پروفایل:", error)
+        logger.warning(
+            "Profile image processing rejected: %s",
+            type(error).__name__
+        )
 
         raise HTTPException(
             status_code=400,
@@ -902,20 +933,25 @@ async def upload_profile_image(
 
     except Exception as error:
 
-        if temp_path and temp_path.exists():
-            temp_path.unlink()
+        safe_remove_file(
+            temp_path,
+            "فایل موقت تصویر پروفایل"
+        )
 
-        if processed_path and processed_path.exists():
-            processed_path.unlink()
+        safe_remove_file(
+            processed_path,
+            "تصویر پردازش‌شده پروفایل"
+        )
 
-        if (
-            not saved_to_database
-            and final_path
-            and final_path.exists()
-        ):
-            final_path.unlink()
+        if not saved_to_database:
+            safe_remove_file(
+                final_path,
+                "تصویر نهایی ثبت‌نشده پروفایل"
+            )
 
-        print("خطای بارگذاری تصویر پروفایل:", error)
+        logger.exception(
+            "Unexpected profile image upload failure"
+        )
 
         raise HTTPException(
             status_code=500,
@@ -1663,6 +1699,19 @@ async def upload_attachment(
                 detail="نوع فایل یا پسوند آن مجاز نیست."
             )
 
+        # محدودیت تعداد آپلود فایل
+        client_ip = get_client_ip(request)
+
+        if check_rate_limit(
+            f"attachment-upload:{user_id}:{client_ip}",
+            5,
+            900
+        ):
+            raise HTTPException(
+                status_code=429,
+                detail="تعداد آپلود فایل بیش از حد مجاز است. ۱۵ دقیقه بعد دوباره تلاش کنید."
+            )
+
         # ایجاد نام تصادفی برای ذخیره فایل
         stored_name = uuid.uuid4().hex + extension
 
@@ -1805,15 +1854,7 @@ async def upload_attachment(
         message_id = result["message_id"]
         attachment_id = result["attachment_id"]
 
-        created_at = datetime.now().isoformat()
-
-        reply_preview = await asyncio.to_thread(
-            get_reply_preview,
-            conversation_id,
-            reply_to_message_id
-        )
-
-        # اطلاعات مجاز پیوست برای کاربران
+        # اطلاعات پیوست پس از ثبت موفق دیتابیس آماده می‌شود
         attachment_data = {
             "id": attachment_id,
             "original_name": original_name,
@@ -1821,64 +1862,79 @@ async def upload_attachment(
             "file_size": file_size
         }
 
-        # ساخت پیام برای ارسال زنده
-        message_data = {
-            "type": "new_message",
-            "id": message_id,
-            "sender_id": user_id,
-            "username": username,
-            "full_name": user["full_name"],
-            "profile_image_url": (
-                f"/profile/image/{user_id}"
-                if user.get("profile_image")
-                else None
-            ),
-            "conversation_id": conversation_id,
-            "content": message_content,
-            "created_at": created_at,
-            "attachments": [attachment_data],
-            **reply_preview
-        }
+        try:
+            created_at = datetime.now().isoformat()
 
-        # دریافت اعضای گفت‌وگو
-        members = await asyncio.to_thread(
-            get_conversation_members,
-            conversation_id
-        )
+            reply_preview = await asyncio.to_thread(
+                get_reply_preview,
+                conversation_id,
+                reply_to_message_id
+            )
 
-        # اطلاع‌رسانی به تمام اعضا
-        for member in members:
+            # ساخت پیام برای ارسال زنده
+            message_data = {
+                "type": "new_message",
+                "id": message_id,
+                "sender_id": user_id,
+                "username": username,
+                "full_name": user["full_name"],
+                "profile_image_url": (
+                    f"/profile/image/{user_id}"
+                    if user.get("profile_image")
+                    else None
+                ),
+                "conversation_id": conversation_id,
+                "content": message_content,
+                "created_at": created_at,
+                "attachments": [attachment_data],
+                **reply_preview
+            }
 
-            if member["user_id"] == user_id:
+            # دریافت اعضای گفت‌وگو
+            members = await asyncio.to_thread(
+                get_conversation_members,
+                conversation_id
+            )
 
-                sender_data = message_data.copy()
-                sender_data["type"] = "message_sent"
+            # اطلاع‌رسانی به تمام اعضا
+            for member in members:
 
-                await send_to_user(
-                    member["username"],
-                    sender_data
-                )
+                if member["user_id"] == user_id:
 
-            else:
+                    sender_data = message_data.copy()
+                    sender_data["type"] = "message_sent"
 
-                await send_to_user(
-                    member["username"],
-                    message_data
-                )
+                    await send_to_user(
+                        member["username"],
+                        sender_data
+                    )
 
-                # ثبت و ارسال اعلان فایل پیوست
+                else:
 
-                await create_and_send_notification(
-                    member["username"],
-                    member["user_id"],
-                    user_id,
-                    conversation_id,
-                    message_id,
-                    notification_type,
-                    notification_preview,
-                    username,
-                    user["full_name"]
-                )
+                    await send_to_user(
+                        member["username"],
+                        message_data
+                    )
+
+                    # ثبت و ارسال اعلان فایل پیوست
+
+                    await create_and_send_notification(
+                        member["username"],
+                        member["user_id"],
+                        user_id,
+                        conversation_id,
+                        message_id,
+                        notification_type,
+                        notification_preview,
+                        username,
+                        user["full_name"]
+                    )
+
+        except Exception as error:
+
+            logger.exception(
+                "Attachment was saved, but post-save notifications failed"
+            )
 
         return {
             "success": True,
@@ -1889,32 +1945,34 @@ async def upload_attachment(
 
     except HTTPException:
 
-        if temp_path and temp_path.exists():
-            temp_path.unlink()
+        safe_remove_file(
+            temp_path,
+            "فایل موقت پیوست"
+        )
 
-        if (
-            not database_saved
-            and stored_path
-            and stored_path.exists()
-        ):
-            stored_path.unlink()
+        if not database_saved:
+            safe_remove_file(
+                stored_path,
+                "فایل پیوست ثبت‌نشده"
+            )
 
         raise
 
     except Exception as error:
 
-        if temp_path and temp_path.exists():
-            temp_path.unlink()
+        safe_remove_file(
+            temp_path,
+            "فایل موقت پیوست"
+        )
 
-        if (
-            not database_saved
-            and stored_path
-            and stored_path.exists()
-        ):
-            stored_path.unlink()
+        if not database_saved:
+            safe_remove_file(
+                stored_path,
+                "فایل پیوست ثبت‌نشده"
+            )
 
-        print(
-            f"خطا در آپلود فایل: {error}"
+        logger.exception(
+            "Unexpected attachment upload failure"
         )
 
         raise HTTPException(
@@ -1985,8 +2043,8 @@ async def download_attachment(
 
     if not is_member:
         raise HTTPException(
-            status_code=403,
-            detail="شما اجازه دریافت این فایل را ندارید."
+            status_code=404,
+            detail="فایل موردنظر پیدا نشد."
         )
 
     # جلوگیری از دانلود پیام حذف‌شده یا منقضی‌شده
@@ -2008,9 +2066,16 @@ async def download_attachment(
             detail="مسیر فایل معتبر نیست."
         )
 
-    file_path = (
-        UPLOAD_DIR / stored_name
-    ).resolve()
+    candidate_path = UPLOAD_DIR / stored_name
+
+    # جلوگیری از دسترسی از طریق فایل‌های Symbolic Link
+    if candidate_path.is_symlink():
+        raise HTTPException(
+            status_code=404,
+            detail="فایل موردنظر پیدا نشد."
+        )
+
+    file_path = candidate_path.resolve()
 
     if file_path.parent != UPLOAD_DIR.resolve():
         raise HTTPException(
@@ -2029,6 +2094,9 @@ async def download_attachment(
         path=file_path,
         media_type=attachment["mime_type"],
         filename=attachment["original_name"],
+        headers={
+            "Cache-Control": "private, no-store"
+        },
         content_disposition_type=(
             "inline"
             if attachment["mime_type"] in {
@@ -2109,8 +2177,27 @@ async def send_to_user(username, data, exclude_websocket=None):
 
         except (
             WebSocketDisconnect,
-            RuntimeError
+            RuntimeError,
+            OSError
         ):
+
+            # حذف اتصال خراب، فقط اگر هنوز همین اتصال ثبت شده باشد
+
+            current_connections = connected_clients.get(username)
+
+            if (
+                current_connections is not None
+                and current_connections.get(id(websocket)) is websocket
+            ):
+
+                current_connections.pop(
+                    id(websocket),
+                    None
+                )
+
+                print(
+                    f"اتصال خراب {username} شناسایی و حذف شد."
+                )
 
             continue
 
@@ -2226,9 +2313,11 @@ async def send_online_users():
 
     # دریافت نام کاربران متصل
 
-    online_usernames = set(
-        connected_clients.keys()
-    )
+    online_usernames = {
+        username
+        for username, connections in connected_clients.items()
+        if connections
+    }
 
     # آماده‌سازی اطلاعات کاربران
 
@@ -4369,6 +4458,12 @@ async def websocket_endpoint(websocket: WebSocket):
             f"{username} قطع شد"
         )
 
+    except Exception as error:
+
+        logger.exception(
+            "Unexpected WebSocket failure"
+        )
+
     finally:
 
         # پیدا کردن اتصال‌های فعلی کاربر
@@ -4416,9 +4511,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 except Exception as error:
 
-                    print(
-                        f"خطا در ثبت آخرین بازدید {username}:",
-                        error
+                    logger.exception(
+                        "Failed to update last-seen timestamp"
                     )
 
                 # تأییدهای در انتظار را حذف نمی‌کنیم.

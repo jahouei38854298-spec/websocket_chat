@@ -16,6 +16,18 @@ DB_NAME = os.getenv("DB_NAME")
 DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 
+# محدودیت زمانی اتصال به دیتابیس
+DB_CONNECT_TIMEOUT = int(os.getenv("DB_CONNECT_TIMEOUT", "10"))
+DB_READ_TIMEOUT = int(os.getenv("DB_READ_TIMEOUT", "60"))
+DB_WRITE_TIMEOUT = int(os.getenv("DB_WRITE_TIMEOUT", "60"))
+
+if any(value <= 0 for value in (
+    DB_CONNECT_TIMEOUT,
+    DB_READ_TIMEOUT,
+    DB_WRITE_TIMEOUT
+)):
+    raise RuntimeError("Database timeout values must be positive.")
+
 
 # بررسی تنظیمات ضروری دیتابیس
 if not all([DB_NAME, DB_USER, DB_PASSWORD]):
@@ -34,7 +46,10 @@ def get_connection():
         password=DB_PASSWORD,
         database=DB_NAME,
         charset="utf8mb4",
-        autocommit=False
+        autocommit=False,
+        connect_timeout=DB_CONNECT_TIMEOUT,
+        read_timeout=DB_READ_TIMEOUT,
+        write_timeout=DB_WRITE_TIMEOUT
     )
 
 
@@ -1329,6 +1344,11 @@ def mark_message_delivered(message_id, user_id):
 
         return True
 
+    except Exception:
+
+        connection.rollback()
+        raise
+
     finally:
 
         connection.close()
@@ -1396,6 +1416,11 @@ def mark_message_read(message_id, user_id):
         connection.commit()
 
         return affected_rows > 0
+
+    except Exception:
+
+        connection.rollback()
+        raise
 
     finally:
 
