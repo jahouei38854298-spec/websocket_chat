@@ -1,5 +1,6 @@
 
 import json
+import codecs
 import asyncio
 import os
 import time
@@ -12,6 +13,7 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 
 from config import (
+    APP_ENV,
     COOKIE_SECURE,
     FRONTEND_ORIGIN,
     SESSION_SECRET_KEY,
@@ -40,6 +42,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from security import hash_password, verify_password
 
 from database import (
+    ConversationMembershipError,
     get_user_id,
     get_private_conversation,
     get_or_create_private_conversation,
@@ -54,6 +57,8 @@ from database import (
     update_attachment_cleanup_job_error,
     register_user,
     get_user_by_username,
+    get_user_auth_state,
+    increment_user_session_version,
     get_all_users,
     update_last_seen,
     mark_message_delivered,
@@ -73,6 +78,7 @@ from database import (
     add_group_members,
     create_notification,
     get_unread_notification_count,
+    get_unread_private_message_counts,
     get_user_notifications,
     mark_notification_read,
     mark_all_notifications_read,
@@ -84,7 +90,21 @@ from database import (
     update_user_full_name,
     update_user_password_hash,
     get_user_profile_image,
-    update_user_profile_image
+    update_user_profile_image,
+    get_group_details,
+    get_user_groups,
+    rename_group,
+    remove_group_member,
+    leave_group,
+    transfer_group_ownership,
+    RegistrationRequestConflict,
+    create_registration_request,
+    get_pending_registration_count,
+    get_pending_registration_requests,
+    approve_registration_request,
+    reject_registration_request,
+    create_user_by_admin,
+    update_user_account_status
 )
 
 
@@ -178,6 +198,164 @@ def safe_remove_file(file_path, context):
             context
         )
         return False
+
+
+
+async def save_upload_stream(
+    upload,
+    destination_path,
+    max_size,
+    too_large_detail,
+    header_size=12
+):
+    """
+    ذخیره قطعه‌ای فایل بدون مسدود کردن Event Loop.
+    """
+
+    destination = await asyncio.to_thread(
+        destination_path.open,
+        "wb"
+    )
+
+    file_size = 0
+    file_header = b""
+
+    try:
+        while True:
+            chunk = await upload.read(1024 * 1024)
+
+            if not chunk:
+                break
+
+            file_size += len(chunk)
+
+            if file_size > max_size:
+                raise HTTPException(
+                    status_code=413,
+                    detail=too_large_detail
+                )
+
+            if len(file_header) < header_size:
+                needed = header_size - len(file_header)
+                file_header += chunk[:needed]
+
+            await asyncio.to_thread(
+                destination.write,
+                chunk
+            )
+
+    finally:
+        await asyncio.to_thread(destination.close)
+
+    return file_size, file_header
+
+
+def process_profile_image(temp_path, processed_path):
+    """
+    اعتبارسنجی و پردازش تصویر پروفایل.
+    """
+
+    try:
+        image_context = Image.open(temp_path)
+    except UnidentifiedImageError as error:
+        raise HTTPException(
+            status_code=400,
+            detail="فایل انتخاب‌شده یک تصویر معتبر نیست."
+        ) from error
+
+    with image_context as image:
+
+        if image.format not in {"JPEG", "PNG", "WEBP"}:
+            raise HTTPException(
+                status_code=400,
+                detail="فقط تصاویر JPEG، PNG و WebP مجاز هستند."
+            )
+
+        if (
+            image.width <= 0
+            or image.height <= 0
+            or image.width * image.height > MAX_PROFILE_IMAGE_PIXELS
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="ابعاد تصویر بیش از حد مجاز است."
+            )
+
+        image.verify()
+
+    with Image.open(temp_path) as image:
+
+        image = ImageOps.exif_transpose(image)
+
+        image.thumbnail(
+            (512, 512),
+            Image.Resampling.LANCZOS
+        )
+
+        if image.mode in ("RGBA", "LA"):
+
+            rgba_image = image.convert("RGBA")
+
+            background = Image.new(
+                "RGB",
+                rgba_image.size,
+                (255, 255, 255)
+            )
+
+            background.paste(
+                rgba_image,
+                mask=rgba_image.getchannel("A")
+            )
+
+            image = background
+
+        else:
+            image = image.convert("RGB")
+
+        image.save(
+            processed_path,
+            format="JPEG",
+            quality=88,
+            optimize=True
+        )
+
+
+def is_valid_utf8_text_file(file_path):
+    """
+    اعتبارسنجی UTF-8 به‌صورت تدریجی و بدون خواندن کامل فایل.
+    """
+
+    decoder = codecs.getincrementaldecoder("utf-8-sig")(
+        errors="strict"
+    )
+
+    try:
+        with file_path.open("rb") as source_file:
+
+            while True:
+                chunk = source_file.read(1024 * 1024)
+
+                if not chunk:
+                    break
+
+                if b"\x00" in chunk:
+                    return False
+
+                decoder.decode(
+                    chunk,
+                    final=False
+                )
+
+            decoder.decode(
+                b"",
+                final=True
+            )
+
+        return True
+
+    except UnicodeDecodeError:
+        return False
+
 
 MAX_PROFILE_IMAGE_SIZE = 5 * 1024 * 1024
 MAX_PROFILE_IMAGE_PIXELS = 20_000_000
@@ -310,33 +488,268 @@ async def auto_delete_messages():
         await asyncio.sleep(30)
 
 
+def cleanup_stale_upload_temp_files():
+
+    now = time.time()
+    deleted_count = 0
+
+    cleanup_targets = (
+        (UPLOAD_DIR, (".part",)),
+        (PROFILE_IMAGE_DIR, (".upload", ".tmp")),
+    )
+
+    for directory, allowed_suffixes in cleanup_targets:
+
+        try:
+
+            if directory.is_symlink() or not directory.is_dir():
+                logger.error(
+                    "Temporary cleanup directory rejected: %s",
+                    directory
+                )
+                continue
+
+            with os.scandir(directory) as entries:
+
+                for entry in entries:
+
+                    if not entry.name.endswith(allowed_suffixes):
+                        continue
+
+                    try:
+
+                        if entry.is_symlink():
+                            continue
+
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+
+                        initial_stat = entry.stat(
+                            follow_symlinks=False
+                        )
+
+                        age_seconds = now - initial_stat.st_mtime
+
+                        if age_seconds < 86400:
+                            continue
+
+                        # بررسی مجدد مشخصات فایل پیش از حذف
+                        current_stat = entry.stat(
+                            follow_symlinks=False
+                        )
+
+                        if (
+                            initial_stat.st_ino != current_stat.st_ino
+                            or initial_stat.st_dev != current_stat.st_dev
+                            or initial_stat.st_mtime_ns != current_stat.st_mtime_ns
+                        ):
+                            continue
+
+                        if entry.is_symlink():
+                            continue
+
+                        os.unlink(entry.path)
+                        deleted_count += 1
+
+                    except FileNotFoundError:
+                        continue
+
+                    except Exception:
+                        logger.exception(
+                            "Temporary upload cleanup failed: %s",
+                            entry.path
+                        )
+
+        except Exception:
+            logger.exception(
+                "Temporary cleanup directory scan failed: %s",
+                directory
+            )
+
+    return deleted_count
+
+
+async def auto_cleanup_temporary_uploads():
+
+    while True:
+
+        try:
+
+            deleted_count = await asyncio.to_thread(
+                cleanup_stale_upload_temp_files
+            )
+
+            if deleted_count:
+                logger.info(
+                    "Stale temporary upload files deleted: %s",
+                    deleted_count
+                )
+
+        except Exception:
+            logger.exception(
+                "Automatic temporary upload cleanup task failed"
+            )
+
+        await asyncio.sleep(3600)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 
-    task = asyncio.create_task(
-        auto_delete_messages()
-    )
+    tasks = [
+        asyncio.create_task(auto_delete_messages()),
+        asyncio.create_task(auto_cleanup_temporary_uploads()),
+    ]
 
     print("وظیفه حذف خودکار پیام‌ها شروع شد.")
-
-    yield
-
-    task.cancel()
+    print("وظیفه پاک‌سازی فایل‌های موقت شروع شد.")
 
     try:
 
-        await task
+        yield
 
-    except asyncio.CancelledError:
+    finally:
 
-        print("وظیفه حذف خودکار متوقف شد.")
+        for task in tasks:
+            task.cancel()
+
+        await asyncio.gather(
+            *tasks,
+            return_exceptions=True
+        )
+
+        print("وظایف پس‌زمینه متوقف شدند.")
 
 
 # ==========================================
 # 4. ساخت برنامه FastAPI
 # ==========================================
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url="/docs" if APP_ENV == "development" else None,
+    redoc_url="/redoc" if APP_ENV == "development" else None,
+    openapi_url="/openapi.json" if APP_ENV == "development" else None,
+)
+
+
+class SessionRevocationMiddleware:
+    """
+    Validate signed sessions against the current database session version.
+    This middleware runs inside SessionMiddleware and covers HTTP + WebSocket.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+
+        scope_type = scope.get("type")
+
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        session = scope.get("session")
+
+        if not isinstance(session, dict):
+            await self.app(scope, receive, send)
+            return
+
+        user_id = session.get("user_id")
+
+        if user_id is None:
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        public_paths = {"/login", "/register", "/logout"}
+
+        valid_shape = (
+            isinstance(user_id, int)
+            and not isinstance(user_id, bool)
+            and isinstance(session.get("username"), str)
+            and bool(session.get("username"))
+            and isinstance(session.get("session_version"), int)
+            and not isinstance(session.get("session_version"), bool)
+            and session.get("session_version") >= 1
+        )
+
+        if not valid_shape:
+            session.clear()
+
+            if scope_type == "http" and path in public_paths:
+                await self.app(scope, receive, send)
+                return
+
+            if scope_type == "http":
+                response = JSONResponse(
+                    status_code=401,
+                    content={"detail": "نشست کاربری معتبر نیست."}
+                )
+                await response(scope, receive, send)
+            else:
+                await send({
+                    "type": "websocket.close",
+                    "code": 1008
+                })
+
+            return
+
+        try:
+            auth_state = await asyncio.to_thread(
+                get_user_auth_state,
+                user_id
+            )
+
+        except Exception:
+            logger.exception(
+                "User authentication state lookup failed for user_id=%s",
+                user_id
+            )
+
+            if scope_type == "http":
+                response = JSONResponse(
+                    status_code=503,
+                    content={"detail": "بررسی وضعیت حساب موقتاً امکان‌پذیر نیست."}
+                )
+                await response(scope, receive, send)
+            else:
+                await send({
+                    "type": "websocket.close",
+                    "code": 1013
+                })
+
+            return
+
+        session_is_valid = (
+            auth_state is not None
+            and auth_state.get("account_status") == "active"
+            and auth_state.get("session_version") == session.get("session_version")
+        )
+
+        if not session_is_valid:
+            session.clear()
+
+            if scope_type == "http" and path in public_paths:
+                await self.app(scope, receive, send)
+                return
+
+            if scope_type == "http":
+                response = JSONResponse(
+                    status_code=401,
+                    content={"detail": "نشست نامعتبر است یا حساب شما غیرفعال شده است. دوباره وارد شوید."}
+                )
+                await response(scope, receive, send)
+            else:
+                await send({
+                    "type": "websocket.close",
+                    "code": 1008
+                })
+
+            return
+
+        await self.app(scope, receive, send)
 
 
 # ==========================================
@@ -356,6 +769,10 @@ app.add_middleware(
 
     allow_headers=["*"]
 )
+
+
+# اعتبارسنجی نسخه نشست؛ باید داخل SessionMiddleware اجرا شود
+app.add_middleware(SessionRevocationMiddleware)
 
 
 # ==========================================
@@ -473,6 +890,40 @@ class ChangePasswordData(BaseModel):
     )
 
 
+class RejectRegistrationData(BaseModel):
+
+    rejection_reason: str = Field(
+        default="",
+        max_length=500
+    )
+
+
+class AdminCreateUserData(BaseModel):
+
+    username: str = Field(
+        min_length=3,
+        max_length=50
+    )
+
+    password: str = Field(
+        min_length=8,
+        max_length=128
+    )
+
+    full_name: str = Field(
+        min_length=2,
+        max_length=100
+    )
+
+
+class UpdateUserStatusData(BaseModel):
+
+    account_status: str = Field(
+        min_length=1,
+        max_length=20
+    )
+
+
 # ==========================================
 # 9. ثبت‌نام کاربر
 # ==========================================
@@ -507,33 +958,35 @@ async def register(
             detail="نام کاربری و نام کامل الزامی هستند."
         )
 
-    existing_user = await asyncio.to_thread(
-        get_user_by_username,
-        username
-    )
-
-    if existing_user:
-
-        raise HTTPException(
-            status_code=409,
-            detail="این نام کاربری قبلاً ثبت شده است."
-        )
-
     hashed_password = hash_password(
         data.password
     )
 
-    user_id = await asyncio.to_thread(
-        register_user,
-        username,
-        hashed_password,
-        full_name
-    )
+    try:
+        request_id = await asyncio.to_thread(
+            create_registration_request,
+            username,
+            hashed_password,
+            full_name
+        )
+
+    except RegistrationRequestConflict as error:
+        raise HTTPException(
+            status_code=409,
+            detail=str(error)
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
 
     return {
-        "message": "ثبت‌نام با موفقیت انجام شد.",
-        "user_id": user_id,
-        "username": username
+        "message": "درخواست عضویت شما ثبت شد و پس از بررسی مدیر نتیجه اعلام خواهد شد.",
+        "request_id": request_id,
+        "username": username,
+        "status": "pending"
     }
 
 
@@ -586,6 +1039,13 @@ async def login(
             detail="نام کاربری یا رمز عبور اشتباه است."
         )
 
+    if user.get("account_status") != "active":
+
+        raise HTTPException(
+            status_code=403,
+            detail="حساب کاربری شما غیرفعال شده است."
+        )
+
     request.session.clear()
 
     request.session["user_id"] = user["id"]
@@ -593,6 +1053,8 @@ async def login(
     request.session["username"] = user["username"]
 
     request.session["full_name"] = user["full_name"]
+
+    request.session["session_version"] = user["session_version"]
 
     return {
         "message": "ورود با موفقیت انجام شد.",
@@ -652,6 +1114,8 @@ async def get_current_user(request: Request):
         "user_id": user["id"],
         "username": user["username"],
         "full_name": user["full_name"],
+        "role": user["role"],
+        "account_status": user["account_status"],
         "profile_image_url": (
             f"/profile/image/{user['id']}"
             if user.get("profile_image")
@@ -730,98 +1194,32 @@ async def upload_profile_image(
         processed_path = PROFILE_IMAGE_DIR / (file_id + ".tmp")
         final_path = PROFILE_IMAGE_DIR / (file_id + ".jpg")
 
-        file_size = 0
-
-        with temp_path.open("wb") as destination:
-
-            while True:
-
-                chunk = await upload.read(1024 * 1024)
-
-                if not chunk:
-                    break
-
-                file_size += len(chunk)
-
-                if file_size > MAX_PROFILE_IMAGE_SIZE:
-
-                    raise HTTPException(
-                        status_code=413,
-                        detail="حجم تصویر نباید بیشتر از ۵ مگابایت باشد."
-                    )
-
-                destination.write(chunk)
+        file_size, _ = await save_upload_stream(
+            upload,
+            temp_path,
+            MAX_PROFILE_IMAGE_SIZE,
+            "حجم تصویر نباید بیشتر از ۵ مگابایت باشد.",
+            header_size=0
+        )
 
         if file_size == 0:
-
             raise HTTPException(
                 status_code=400,
                 detail="فایل انتخاب‌شده خالی است."
             )
 
-        # بررسی واقعی فرمت تصویر
-        with Image.open(temp_path) as image:
-
-            if image.format not in {"JPEG", "PNG", "WEBP"}:
-
-                raise HTTPException(
-                    status_code=400,
-                    detail="فقط تصاویر JPEG، PNG و WebP مجاز هستند."
-                )
-
-            if (
-                image.width <= 0
-                or image.height <= 0
-                or image.width * image.height > MAX_PROFILE_IMAGE_PIXELS
-            ):
-
-                raise HTTPException(
-                    status_code=400,
-                    detail="ابعاد تصویر بیش از حد مجاز است."
-                )
-
-            image.verify()
-
-        # باز کردن مجدد تصویر و پردازش آن
-        with Image.open(temp_path) as image:
-
-            image = ImageOps.exif_transpose(image)
-
-            image.thumbnail(
-                (512, 512),
-                Image.Resampling.LANCZOS
-            )
-
-            if image.mode in ("RGBA", "LA"):
-
-                rgba_image = image.convert("RGBA")
-
-                background = Image.new(
-                    "RGB",
-                    rgba_image.size,
-                    (255, 255, 255)
-                )
-
-                background.paste(
-                    rgba_image,
-                    mask=rgba_image.getchannel("A")
-                )
-
-                image = background
-
-            else:
-
-                image = image.convert("RGB")
-
-            image.save(
-                processed_path,
-                format="JPEG",
-                quality=88,
-                optimize=True
-            )
+        await asyncio.to_thread(
+            process_profile_image,
+            temp_path,
+            processed_path
+        )
 
         # انتقال فایل پردازش‌شده به مسیر نهایی
-        os.replace(processed_path, final_path)
+        await asyncio.to_thread(
+            os.replace,
+            processed_path,
+            final_path
+        )
 
         old_image = await asyncio.to_thread(
             get_user_profile_image,
@@ -842,6 +1240,12 @@ async def upload_profile_image(
             )
 
         saved_to_database = True
+
+        # حذف فایل خام موقت پس از ثبت موفق تصویر جدید
+        safe_remove_file(
+            temp_path,
+            "فایل خام موقت تصویر پروفایل پس از ثبت موفق"
+        )
 
         # حذف تصویر قبلی پس از ثبت موفق تصویر جدید
         if old_image:
@@ -1201,12 +1605,18 @@ async def change_profile_password(
         new_password_hash
     )
 
-    if not updated:
+    if updated is None:
 
         raise HTTPException(
             status_code=500,
             detail="ذخیره رمز جدید انجام نشد."
         )
+
+    # نشست فعلی با نسخه جدید معتبر می‌ماند؛ نشست‌های قبلی باطل می‌شوند.
+    request.session["session_version"] = updated
+
+    # قطع اتصال‌های WebSocket برقرارشده با نشست قبلی
+    await close_user_connections(username)
 
     return {
         "message": "رمز عبور با موفقیت تغییر کرد."
@@ -1367,6 +1777,28 @@ async def read_one_notification(
 @app.post("/logout")
 async def logout(request: Request):
 
+    user_id = request.session.get("user_id")
+    username = request.session.get("username")
+
+    if (
+        isinstance(user_id, int)
+        and not isinstance(user_id, bool)
+    ):
+
+        new_version = await asyncio.to_thread(
+            increment_user_session_version,
+            user_id
+        )
+
+        if new_version is None:
+            raise HTTPException(
+                status_code=401,
+                detail="حساب کاربری معتبر نیست."
+            )
+
+        if isinstance(username, str) and username:
+            await close_user_connections(username)
+
     request.session.clear()
 
     return {
@@ -1384,6 +1816,42 @@ async def logout(request: Request):
 # ==========================================
 # API ساخت گروه
 # ==========================================
+
+def _validate_group_title(value):
+    """Validate a group title while preserving Persian characters and ZWNJ."""
+    if not isinstance(value, str):
+        raise HTTPException(
+            status_code=400,
+            detail="نام گروه باید متن معتبر باشد."
+        )
+
+    if any(
+        ord(char) < 32
+        or 127 <= ord(char) <= 159
+        or ord(char) in (0x2028, 0x2029)
+        for char in value
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="نام گروه نباید شامل کاراکترهای کنترلی یا خط جدید باشد."
+        )
+
+    title = value.strip()
+
+    if not title:
+        raise HTTPException(
+            status_code=400,
+            detail="نام گروه الزامی است."
+        )
+
+    if len(title) > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="نام گروه حداکثر ۱۰۰ کاراکتر باشد."
+        )
+
+    return title
+
 
 @app.post("/groups")
 async def create_group_api(
@@ -1414,19 +1882,7 @@ async def create_group_api(
     title = data.get("title")
     usernames = data.get("usernames")
 
-    if not isinstance(title, str) or not title.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="نام گروه الزامی است."
-        )
-
-    title = title.strip()
-
-    if len(title) > 100:
-        raise HTTPException(
-            status_code=400,
-            detail="نام گروه حداکثر ۱۰۰ کاراکتر باشد."
-        )
+    title = _validate_group_title(title)
 
     if (
         not isinstance(usernames, list)
@@ -1708,31 +2164,13 @@ async def upload_attachment(
         stored_path = UPLOAD_DIR / stored_name
 
         # ذخیره قطعه‌ای و کنترل حجم فایل
-        file_size = 0
-        file_header = b""
-
-        with temp_path.open("wb") as destination:
-
-            while True:
-
-                chunk = await upload.read(1024 * 1024)
-
-                if not chunk:
-                    break
-
-                file_size += len(chunk)
-
-                if file_size > MAX_FILE_SIZE:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="حجم فایل بیشتر از ۶۰ مگابایت است."
-                    )
-
-                if len(file_header) < 12:
-                    needed = 12 - len(file_header)
-                    file_header += chunk[:needed]
-
-                destination.write(chunk)
+        file_size, file_header = await save_upload_stream(
+            upload,
+            temp_path,
+            MAX_FILE_SIZE,
+            "حجم فایل بیشتر از ۶۰ مگابایت است.",
+            header_size=12
+        )
 
         if file_size == 0:
             raise HTTPException(
@@ -1765,12 +2203,10 @@ async def upload_attachment(
             )
 
         elif expected_mime == "text/plain":
-            try:
-                file_content = temp_path.read_bytes()
-                file_content.decode("utf-8-sig")
-                valid_signature = b"\x00" not in file_content
-            except UnicodeDecodeError:
-                valid_signature = False
+            valid_signature = await asyncio.to_thread(
+                is_valid_utf8_text_file,
+                temp_path
+            )
 
         elif expected_mime == "audio/webm":
             valid_signature = file_header.startswith(
@@ -1817,7 +2253,8 @@ async def upload_attachment(
         )
 
         # انتقال فایل موقت به محل نهایی
-        os.replace(
+        await asyncio.to_thread(
+            os.replace,
             temp_path,
             stored_path
         )
@@ -1885,6 +2322,16 @@ async def upload_attachment(
             # اطلاع‌رسانی به تمام اعضا
             for member in members:
 
+                # بررسی عضویت فعلی پیش از ارسال پیام یا پیوست
+                is_current_member = await asyncio.to_thread(
+                    is_conversation_member,
+                    member["user_id"],
+                    conversation_id
+                )
+
+                if not is_current_member:
+                    continue
+
                 if member["user_id"] == user_id:
 
                     sender_data = message_data.copy()
@@ -1928,6 +2375,24 @@ async def upload_attachment(
             "attachment": attachment_data,
             "message": "فایل با موفقیت ارسال شد."
         }
+
+    except ConversationMembershipError as error:
+
+        safe_remove_file(
+            temp_path,
+            "فایل موقت پیوست"
+        )
+
+        if not database_saved:
+            safe_remove_file(
+                stored_path,
+                "فایل پیوست ثبت‌نشده"
+            )
+
+        raise HTTPException(
+            status_code=403,
+            detail=str(error)
+        ) from error
 
     except HTTPException:
 
@@ -2113,6 +2578,45 @@ async def download_attachment(
 connected_clients = {}
 
 
+async def close_user_connections(username):
+
+    connections = list(
+        connected_clients.get(username, {}).items()
+    )
+
+    for connection_id, websocket in connections:
+
+        try:
+            await websocket.close(
+                code=1008,
+                reason="نشست کاربری باطل شده است."
+            )
+
+        except Exception:
+            logger.warning(
+                "Failed to close an old WebSocket for %s",
+                username,
+                exc_info=True
+            )
+
+        current_connections = connected_clients.get(username)
+
+        if (
+            current_connections is not None
+            and current_connections.get(connection_id) is websocket
+        ):
+            current_connections.pop(connection_id, None)
+
+    if not connected_clients.get(username):
+        connected_clients.pop(username, None)
+
+    try:
+        await send_online_users()
+    except Exception:
+        logger.exception(
+            "Failed to broadcast online users after session revocation."
+        )
+
 
 # ==========================================
 # 15. ارسال اطلاعات به تمام اتصال‌های یک کاربر
@@ -2191,6 +2695,34 @@ async def send_to_user(username, data, exclude_websocket=None):
 
 
 
+async def send_contact_unread_counts(username, user_id):
+    """Send unread private-message counts to all user connections."""
+
+    try:
+        counts = await asyncio.to_thread(
+            get_unread_private_message_counts,
+            user_id
+        )
+
+        await send_to_user(
+            username,
+            {
+                "type": "contact_unread_counts",
+                "counts": {
+                    str(sender_id): int(count)
+                    for sender_id, count in counts.items()
+                }
+            }
+        )
+
+    except Exception as error:
+        print(
+            f"خطا در ارسال شمارنده پیام‌های خوانده‌نشده "
+            f"برای {username}:",
+            error
+        )
+
+
 # ==========================================
 # ارسال اعلان ذخیره‌شده به کاربر
 # ==========================================
@@ -2220,6 +2752,19 @@ async def create_and_send_notification(
             notification_type,
             message_preview
         )
+
+        if notification_id is None:
+            return None
+
+        # بررسی مجدد عضویت پیش از ارسال رویداد زنده
+        is_current_member = await asyncio.to_thread(
+            is_conversation_member,
+            recipient_id,
+            conversation_id
+        )
+
+        if not is_current_member:
+            return None
 
         # دریافت تعداد اعلان‌های خوانده‌نشده
 
@@ -2261,6 +2806,11 @@ async def create_and_send_notification(
         successful_sends = await send_to_user(
             recipient_username,
             notification_data
+        )
+
+        await send_contact_unread_counts(
+            recipient_username,
+            recipient_id
         )
 
         print(
@@ -2367,7 +2917,11 @@ async def send_online_users():
 async def send_message_history(
     websocket,
     username,
-    only_conversation_id=None
+    only_conversation_id=None,
+    before_created_at=None,
+    before_message_id=None,
+    request_id=None,
+    is_older_page=False
 ):
 
     print(
@@ -2424,9 +2978,12 @@ async def send_message_history(
             f"{other_username or conversation['title']}"
         )
 
-        history = await asyncio.to_thread(
+        history, has_more = await asyncio.to_thread(
             get_conversation_messages,
-            conversation_id
+            conversation_id,
+            50,
+            before_created_at,
+            before_message_id
         )
 
         print(
@@ -2593,7 +3150,22 @@ async def send_message_history(
 
             "is_selected": only_conversation_id is not None,
 
-            "messages": messages_data
+            "messages": messages_data,
+
+            "has_more": has_more,
+
+            "oldest_cursor": (
+                {
+                    "created_at": history[0]["created_at"].isoformat(),
+                    "message_id": history[0]["id"]
+                }
+                if history
+                else None
+            ),
+
+            "is_older_page": is_older_page,
+
+            "request_id": request_id
 
         }
 
@@ -2627,6 +3199,7 @@ async def handle_delivery_confirmation(
     if (
         not isinstance(message_id, int)
         or isinstance(message_id, bool)
+        or message_id <= 0
     ):
 
         return None
@@ -2716,11 +3289,18 @@ async def handle_delivery_confirmation(
 
         # ثبت رسید تحویل در دیتابیس
 
-        await asyncio.to_thread(
+        receipt_saved = await asyncio.to_thread(
             mark_message_delivered,
             message_id,
             recipient_id
         )
+
+        if not receipt_saved:
+            print(
+                f"رسید تحویل پیام {message_id} "
+                "ثبت نشد یا قبلاً ثبت شده است."
+            )
+            return None
 
         print(
             f"رسید تحویل پیام {message_id} "
@@ -2799,6 +3379,28 @@ async def handle_read_confirmation(
 
             return None
 
+        # اگر مرورگر شناسه گفتگو را فرستاده باشد،
+        # باید با گفتگوی واقعی پیام مطابقت داشته باشد.
+        # نبودن این فیلد برای سازگاری با نسخه قدیمی مجاز است.
+
+        conversation_id = data.get("conversation_id")
+
+        if conversation_id is not None:
+
+            if (
+                not isinstance(conversation_id, int)
+                or isinstance(conversation_id, bool)
+                or conversation_id <= 0
+                or conversation_id != message_info["conversation_id"]
+            ):
+
+                print(
+                    f"رسید خواندن پیام {message_id} رد شد؛ "
+                    "شناسه گفتگو نامعتبر یا نامنطبق است."
+                )
+
+                return None
+
         if message_info.get("deleted_at") is not None:
 
             print(
@@ -2849,6 +3451,11 @@ async def handle_read_confirmation(
                     "marked_count": marked_notifications,
                     "unread_count": unread_count
                 }
+            )
+
+            await send_contact_unread_counts(
+                username,
+                user_id
             )
 
         except Exception as notification_error:
@@ -3353,6 +3960,7 @@ async def websocket_endpoint(websocket: WebSocket):
     if (
         user is None
         or user["id"] != user_id
+        or user.get("account_status") != "active"
     ):
 
         await websocket.close(
@@ -3454,6 +4062,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 )
             )
 
+            await send_contact_unread_counts(
+                username,
+                user_id
+            )
+
             print(
                 f"تاریخچه اعلان‌های {username} ارسال شد. "
                 f"تعداد اعلان‌ها: {len(notifications_data)} "
@@ -3526,17 +4139,169 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             # ==================================
+            # بارگذاری صفحه قدیمی‌تر تاریخچه
+            # ==================================
+
+            if data.get("type") == "load_older_messages":
+
+                requested_id = data.get("conversation_id")
+                request_id = data.get("request_id")
+                cursor_data = data.get("cursor")
+
+                if (
+                    not isinstance(requested_id, int)
+                    or isinstance(requested_id, bool)
+                    or requested_id <= 0
+                    or not isinstance(request_id, int)
+                    or isinstance(request_id, bool)
+                    or request_id <= 0
+                    or not isinstance(cursor_data, dict)
+                ):
+                    continue
+
+                cursor_created_at = cursor_data.get("created_at")
+                cursor_message_id = cursor_data.get("message_id")
+
+                if (
+                    not isinstance(cursor_created_at, str)
+                    or not isinstance(cursor_message_id, int)
+                    or isinstance(cursor_message_id, bool)
+                    or cursor_message_id <= 0
+                ):
+                    continue
+
+                try:
+                    parsed_cursor = datetime.fromisoformat(
+                        cursor_created_at
+                    )
+
+                    if parsed_cursor.tzinfo is not None:
+                        continue
+
+                except (TypeError, ValueError):
+                    continue
+
+                is_member = await asyncio.to_thread(
+                    is_conversation_member,
+                    user_id,
+                    requested_id
+                )
+
+                if not is_member:
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "app_error",
+                            "message": "عضویت شما در این گفت‌وگو تأیید نشد."
+                        }, ensure_ascii=False)
+                    )
+                    continue
+
+                await send_message_history(
+                    websocket,
+                    username,
+                    only_conversation_id=requested_id,
+                    before_created_at=parsed_cursor,
+                    before_message_id=cursor_message_id,
+                    request_id=request_id,
+                    is_older_page=True
+                )
+
+                continue
+
+            # ==================================
+            # بازکردن گفت‌وگوی خصوصی با یک کاربر
+            # ==================================
+
+            if data.get("type") == "open_private_conversation":
+
+                target_username = data.get("target_username")
+                request_id = data.get("request_id")
+
+                if (
+                    not isinstance(target_username, str)
+                    or not target_username.strip()
+                    or len(target_username.strip()) > 64
+                    or target_username.strip() == username
+                    or not isinstance(request_id, int)
+                    or isinstance(request_id, bool)
+                    or request_id <= 0
+                ):
+                    continue
+
+                target_username = target_username.strip()
+
+                target_id = await asyncio.to_thread(
+                    get_user_id,
+                    target_username
+                )
+
+                if target_id is None:
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": "کاربر موردنظر پیدا نشد.",
+                        "request_id": request_id
+                    }, ensure_ascii=False))
+                    continue
+
+                if target_id == user_id:
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": "امکان گفت‌وگوی خصوصی با خودتان وجود ندارد.",
+                        "request_id": request_id
+                    }, ensure_ascii=False))
+                    continue
+
+                try:
+                    private_conversation_id = await asyncio.to_thread(
+                        get_or_create_private_conversation,
+                        user_id,
+                        target_id
+                    )
+
+                except Exception as exc:
+                    print(
+                        "خطا در بازکردن گفت‌وگوی خصوصی:",
+                        repr(exc)
+                    )
+
+                    await websocket.send_text(json.dumps({
+                        "type": "app_error",
+                        "message": "بازکردن گفت‌وگوی خصوصی با مشکل مواجه شد.",
+                        "request_id": request_id
+                    }, ensure_ascii=False))
+
+                    continue
+
+                await send_message_history(
+                    websocket,
+                    username,
+                    only_conversation_id=private_conversation_id,
+                    request_id=request_id
+                )
+
+                continue
+
+
+            # ==================================
             # بازکردن یک گفت‌وگوی مشخص
             # ==================================
 
             if data.get("type") == "open_conversation":
 
                 requested_id = data.get("conversation_id")
+                request_id = data.get("request_id")
 
                 if (
                     not isinstance(requested_id, int)
                     or isinstance(requested_id, bool)
                     or requested_id <= 0
+                ):
+                    continue
+
+                if request_id is not None and (
+                    not isinstance(request_id, int)
+                    or isinstance(request_id, bool)
+                    or request_id <= 0
                 ):
                     continue
 
@@ -3560,7 +4325,8 @@ async def websocket_endpoint(websocket: WebSocket):
                 await send_message_history(
                     websocket,
                     username,
-                    only_conversation_id=requested_id
+                    only_conversation_id=requested_id,
+                    request_id=request_id
                 )
 
                 continue
@@ -3610,7 +4376,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
 
 
-            
+
             # ==================================
             # دریافت درخواست حذف پیام
             # ==================================
@@ -3625,7 +4391,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 continue
 
-        
+
 
             # ==================================
             # دریافت درخواست جست‌وجوی پیام
@@ -4105,6 +4871,16 @@ async def websocket_endpoint(websocket: WebSocket):
                     if member["user_id"] == user_id:
                         continue
 
+                    # جلوگیری از ارسال به عضو حذف‌شده از فهرست قدیمی
+                    is_current_member = await asyncio.to_thread(
+                        is_conversation_member,
+                        member["user_id"],
+                        conversation_id
+                    )
+
+                    if not is_current_member:
+                        continue
+
                     await send_to_user(
                         member["username"],
                         group_message_data
@@ -4398,7 +5174,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 )
             )
 
-            
+
 
             # ارسال پیام به تمام اتصال‌های گیرنده
 
@@ -4431,7 +5207,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
             else:
 
-                
+
 
                 await websocket.send_text(
                     "پیام ذخیره شد؛ "
@@ -4519,3 +5295,571 @@ async def websocket_endpoint(websocket: WebSocket):
                     f"تعداد اتصال‌های باقی‌مانده: "
                     f"{len(user_connections)}"
                 )
+
+
+
+# STAGE 33.8 GROUP MANAGEMENT API
+
+async def require_admin_api_user(request: Request):
+
+    user_id = request.session.get("user_id")
+    username = request.session.get("username")
+    session_version = request.session.get("session_version")
+
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or not isinstance(username, str)
+        or not username
+        or not isinstance(session_version, int)
+        or isinstance(session_version, bool)
+    ):
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="ابتدا وارد حساب کاربری شوید."
+        )
+
+    user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if (
+        user is None
+        or user["id"] != user_id
+        or user.get("account_status") != "active"
+        or user.get("session_version") != session_version
+    ):
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="نشست کاربر معتبر نیست یا حساب غیرفعال شده است."
+        )
+
+    if user.get("role") not in ("admin", "super_admin"):
+
+        raise HTTPException(
+            status_code=403,
+            detail="شما اجازه دسترسی به بخش مدیریت را ندارید."
+        )
+
+    return {
+        "user_id": user["id"],
+        "role": user["role"]
+    }
+
+
+# ==========================================
+# STAGE 34 - ADMIN MEMBERSHIP MANAGEMENT API
+# ==========================================
+
+@app.get("/admin/membership-requests")
+async def admin_get_membership_requests(request: Request):
+
+    admin = await require_admin_api_user(request)
+
+    pending_count = await asyncio.to_thread(
+        get_pending_registration_count
+    )
+
+    requests = await asyncio.to_thread(
+        get_pending_registration_requests
+    )
+
+    return {
+        "pending_count": pending_count,
+        "requests": requests
+    }
+
+
+@app.post("/admin/membership-requests/{request_id}/approve")
+async def admin_approve_membership_request(
+    request_id: int,
+    request: Request
+):
+
+    admin = await require_admin_api_user(request)
+
+    try:
+        user_id = await asyncio.to_thread(
+            approve_registration_request,
+            request_id,
+            admin["user_id"]
+        )
+
+    except ValueError as error:
+        message = str(error)
+
+        if "پیدا نشد" in message:
+            status_code = 404
+        else:
+            status_code = 409
+
+        raise HTTPException(
+            status_code=status_code,
+            detail=message
+        )
+
+    return {
+        "message": "درخواست عضویت تأیید شد.",
+        "request_id": request_id,
+        "user_id": user_id
+    }
+
+
+@app.post("/admin/membership-requests/{request_id}/reject")
+async def admin_reject_membership_request(
+    request_id: int,
+    data: RejectRegistrationData,
+    request: Request
+):
+
+    admin = await require_admin_api_user(request)
+
+    rejection_reason = data.rejection_reason.strip() or None
+
+    try:
+        await asyncio.to_thread(
+            reject_registration_request,
+            request_id,
+            admin["user_id"],
+            rejection_reason
+        )
+
+    except ValueError as error:
+        message = str(error)
+
+        if "پیدا نشد" in message:
+            status_code = 404
+        else:
+            status_code = 409
+
+        raise HTTPException(
+            status_code=status_code,
+            detail=message
+        )
+
+    return {
+        "message": "درخواست عضویت رد شد.",
+        "request_id": request_id
+    }
+
+
+# ==========================================
+# STAGE 35 - ADMIN USER MANAGEMENT API
+# ==========================================
+
+@app.get("/admin/users")
+async def admin_get_users(request: Request):
+
+    admin = await require_admin_api_user(request)
+
+    users = await asyncio.to_thread(
+        get_all_users
+    )
+
+    return {
+        "users": users,
+        "total": len(users)
+    }
+
+
+@app.post("/admin/users")
+async def admin_create_user(
+    data: AdminCreateUserData,
+    request: Request
+):
+
+    admin = await require_admin_api_user(request)
+
+    username = data.username.strip()
+    full_name = data.full_name.strip()
+
+    if not username or not full_name:
+        raise HTTPException(
+            status_code=400,
+            detail="نام کاربری و نام نمایشی الزامی هستند."
+        )
+
+    hashed_password = hash_password(data.password)
+
+    try:
+        user_id = await asyncio.to_thread(
+            create_user_by_admin,
+            username,
+            hashed_password,
+            full_name
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=409,
+            detail=str(error)
+        )
+
+    return {
+        "message": "حساب کاربری با موفقیت ایجاد شد.",
+        "user_id": user_id,
+        "username": username,
+        "role": "user",
+        "account_status": "active"
+    }
+
+
+@app.patch("/admin/users/{target_user_id}/status")
+async def admin_update_user_status(
+    target_user_id: int,
+    data: UpdateUserStatusData,
+    request: Request
+):
+
+    admin = await require_admin_api_user(request)
+
+    try:
+        await asyncio.to_thread(
+            update_user_account_status,
+            admin["user_id"],
+            target_user_id,
+            data.account_status
+        )
+
+    except PermissionError as error:
+        raise HTTPException(
+            status_code=403,
+            detail=str(error)
+        )
+
+    except ValueError as error:
+        message = str(error)
+
+        if "پیدا نشد" in message:
+            status_code = 404
+        else:
+            status_code = 400
+
+        raise HTTPException(
+            status_code=status_code,
+            detail=message
+        )
+
+    return {
+        "message": "وضعیت حساب کاربری تغییر کرد.",
+        "user_id": target_user_id,
+        "account_status": data.account_status
+    }
+
+
+async def require_group_api_user(request: Request):
+
+    user_id = request.session.get("user_id")
+    username = request.session.get("username")
+
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or not isinstance(username, str)
+        or not username
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="ابتدا وارد حساب کاربری شوید."
+        )
+
+    user = await asyncio.to_thread(
+        get_user_by_username,
+        username
+    )
+
+    if user is None or user["id"] != user_id:
+        request.session.clear()
+
+        raise HTTPException(
+            status_code=401,
+            detail="نشست کاربر معتبر نیست."
+        )
+
+    return user_id
+
+
+@app.get("/groups")
+async def list_user_groups(request: Request):
+
+    user_id = await require_group_api_user(request)
+
+    groups = await asyncio.to_thread(
+        get_user_groups,
+        user_id
+    )
+
+    return {
+        "groups": groups,
+        "count": len(groups)
+    }
+
+
+@app.get("/groups/{conversation_id}/members")
+async def list_group_members(
+    conversation_id: int,
+    request: Request
+):
+
+    user_id = await require_group_api_user(request)
+
+    if conversation_id <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="شناسه گروه معتبر نیست."
+        )
+
+    group = await asyncio.to_thread(
+        get_group_details,
+        conversation_id
+    )
+
+    if group is None or group["conversation_type"] != "group":
+        raise HTTPException(
+            status_code=404,
+            detail="گروه پیدا نشد."
+        )
+
+    is_member = await asyncio.to_thread(
+        is_conversation_member,
+        user_id,
+        conversation_id
+    )
+
+    if not is_member:
+        raise HTTPException(
+            status_code=403,
+            detail="شما عضو این گروه نیستید."
+        )
+
+    members = await asyncio.to_thread(
+        get_conversation_members,
+        conversation_id
+    )
+
+    return {
+        "conversation_id": conversation_id,
+        "title": group["title"],
+        "creator_id": group["creator_id"],
+        "members": members,
+        "count": len(members)
+    }
+
+
+@app.put("/groups/{conversation_id}")
+async def rename_group_api(
+    conversation_id: int,
+    data: dict,
+    request: Request
+):
+
+    user_id = await require_group_api_user(request)
+
+    if conversation_id <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="شناسه گروه معتبر نیست."
+        )
+
+    title = data.get("title")
+
+    title = _validate_group_title(title)
+
+    result = await asyncio.to_thread(
+        rename_group,
+        conversation_id,
+        user_id,
+        title
+    )
+
+    if result == "not_found":
+        raise HTTPException(
+            status_code=404,
+            detail="گروه پیدا نشد."
+        )
+
+    if result == "forbidden":
+        raise HTTPException(
+            status_code=403,
+            detail="فقط سازنده گروه می‌تواند نام آن را تغییر دهد."
+        )
+
+    return {
+        "success": True,
+        "conversation_id": conversation_id,
+        "title": title
+    }
+
+
+
+@app.put("/groups/{conversation_id}/owner")
+async def transfer_group_ownership_api(
+    conversation_id: int,
+    data: dict,
+    request: Request
+):
+    user_id = await require_group_api_user(request)
+
+    if conversation_id <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="شناسه گروه معتبر نیست."
+        )
+
+    target_user_id = data.get("target_user_id")
+
+    if (
+        isinstance(target_user_id, bool)
+        or not isinstance(target_user_id, int)
+        or target_user_id <= 0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="شناسه مالک جدید معتبر نیست."
+        )
+
+    result = await asyncio.to_thread(
+        transfer_group_ownership,
+        conversation_id,
+        user_id,
+        target_user_id
+    )
+
+    if result == "not_found":
+        raise HTTPException(
+            status_code=404,
+            detail="گروه پیدا نشد یا مالکیت آن معتبر نیست."
+        )
+
+    if result == "forbidden":
+        raise HTTPException(
+            status_code=403,
+            detail="فقط مالک فعلی گروه می‌تواند مالکیت را منتقل کند."
+        )
+
+    if result == "same_owner":
+        raise HTTPException(
+            status_code=409,
+            detail="این کاربر هم‌اکنون مالک گروه است."
+        )
+
+    if result == "member_not_found":
+        raise HTTPException(
+            status_code=404,
+            detail="مالک جدید باید ابتدا عضو گروه باشد."
+        )
+
+    return {
+        "success": True,
+        "conversation_id": conversation_id,
+        "previous_owner_id": user_id,
+        "new_owner_id": target_user_id,
+        "message": "مالکیت گروه با موفقیت منتقل شد."
+    }
+
+
+@app.delete("/groups/{conversation_id}/members/{target_user_id}")
+async def remove_group_member_api(
+    conversation_id: int,
+    target_user_id: int,
+    request: Request
+):
+
+    user_id = await require_group_api_user(request)
+
+    if conversation_id <= 0 or target_user_id <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="شناسه گروه یا کاربر معتبر نیست."
+        )
+
+    result = await asyncio.to_thread(
+        remove_group_member,
+        conversation_id,
+        user_id,
+        target_user_id
+    )
+
+    if result == "not_found":
+        raise HTTPException(
+            status_code=404,
+            detail="گروه پیدا نشد."
+        )
+
+    if result == "forbidden":
+        raise HTTPException(
+            status_code=403,
+            detail="فقط سازنده گروه می‌تواند اعضا را حذف کند."
+        )
+
+    if result == "owner_protected":
+        raise HTTPException(
+            status_code=409,
+            detail="سازنده گروه قابل حذف نیست."
+        )
+
+    if result == "member_not_found":
+        raise HTTPException(
+            status_code=404,
+            detail="این کاربر عضو گروه نیست."
+        )
+
+    return {
+        "success": True,
+        "message": "عضو با موفقیت از گروه حذف شد.",
+        "conversation_id": conversation_id,
+        "removed_user_id": target_user_id
+    }
+
+
+@app.post("/groups/{conversation_id}/leave")
+async def leave_group_api(
+    conversation_id: int,
+    request: Request
+):
+
+    user_id = await require_group_api_user(request)
+
+    if conversation_id <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="شناسه گروه معتبر نیست."
+        )
+
+    result = await asyncio.to_thread(
+        leave_group,
+        conversation_id,
+        user_id
+    )
+
+    if result == "not_found":
+        raise HTTPException(
+            status_code=404,
+            detail="گروه پیدا نشد."
+        )
+
+    if result == "owner_protected":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "سازنده گروه نمی‌تواند خارج شود. "
+                "ابتدا باید امکان انتقال مالکیت فراهم شود."
+            )
+        )
+
+    if result == "not_member":
+        raise HTTPException(
+            status_code=403,
+            detail="شما عضو این گروه نیستید."
+        )
+
+    return {
+        "success": True,
+        "message": "با موفقیت از گروه خارج شدید.",
+        "conversation_id": conversation_id
+    }

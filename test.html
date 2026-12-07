@@ -685,6 +685,13 @@
 
         let currentConversationType = "private";
 
+        // وضعیت صفحه‌بندی تاریخچه پیام‌ها
+        let historyRequestIdCounter = 0;
+        let currentHistoryRequestId = null;
+        let olderHistoryLoading = false;
+        let hasOlderMessages = false;
+        let oldestMessageCursor = null;
+
 
         // شناسه پیام‌های دریافت‌شده
 
@@ -781,7 +788,7 @@
 
         // نمایش یک پیام دریافتی یا ذخیره شده
 
-        function displayMessage(message) {
+        function displayMessage(message, prepend = false) {
 
             const messagesBox =
                 document.getElementById("messages");
@@ -807,9 +814,7 @@
             // ذخیره شناسه پیام برای شناسایی آن هنگام دریافت رسید
 
             if (message.id) {
-
                 div.dataset.messageId = message.id;
-
             }
 
 
@@ -872,10 +877,8 @@
                 const date = new Date(message.created_at);
 
                 if (!isNaN(date.getTime())) {
-
                     time.textContent =
                         date.toLocaleString("fa-IR");
-
                 }
 
             }
@@ -892,32 +895,16 @@
                 const deliveryStatus =
                     message.delivery_status || "sent";
 
-
-                // ذخیره وضعیت پیام
-
                 status.dataset.status = deliveryStatus;
 
-
-                // تعیین تعداد تیک‌ها
-
-                if (deliveryStatus === "read") {
-
+                if (
+                    deliveryStatus === "read" ||
+                    deliveryStatus === "delivered"
+                ) {
                     status.textContent = " ✓✓";
-
-                }
-
-                else if (deliveryStatus === "delivered") {
-
-                    status.textContent = " ✓✓";
-
-                }
-
-                else {
-
+                } else {
                     status.textContent = " ✓";
-
                 }
-
 
                 time.appendChild(status);
 
@@ -925,7 +912,6 @@
 
 
             div.appendChild(title);
-
             div.appendChild(content);
 
             attachments.forEach(function(attachment) {
@@ -972,7 +958,6 @@
 
                         previewStatus.remove();
 
-                        // پیش‌نمایش تصویر
                         if (mimeType.startsWith("image/")) {
 
                             const imageLink = document.createElement("a");
@@ -1001,7 +986,6 @@
 
                         }
 
-                        // پیش‌نمایش PDF
                         else if (mimeType === "application/pdf") {
 
                             const pdfFrame = document.createElement("iframe");
@@ -1070,8 +1054,6 @@
 
             div.appendChild(time);
 
-            
-
 
             // ایجاد دکمه ویرایش برای پیام‌های خود کاربر
 
@@ -1080,16 +1062,13 @@
                 const editButton = document.createElement("button");
 
                 editButton.textContent = "ویرایش";
-
                 editButton.type = "button";
 
                 editButton.onclick = function() {
-
                     editMessage(
                         message.id,
                         message.content || ""
                     );
-
                 };
 
                 div.appendChild(editButton);
@@ -1100,13 +1079,10 @@
                 const deleteButton = document.createElement("button");
 
                 deleteButton.textContent = "حذف";
-
                 deleteButton.type = "button";
 
                 deleteButton.onclick = function() {
-
                     deleteMessage(message.id);
-
                 };
 
                 div.appendChild(deleteButton);
@@ -1114,15 +1090,31 @@
             }
 
 
-            messagesBox.appendChild(div);
+            if (prepend) {
 
-            messagesBox.scrollTop =
-                messagesBox.scrollHeight;
+                const firstMessage =
+                    messagesBox.querySelector(".message");
+
+                if (firstMessage) {
+                    messagesBox.insertBefore(div, firstMessage);
+                } else {
+                    messagesBox.appendChild(div);
+                }
+
+            } else {
+
+                messagesBox.appendChild(div);
+
+                messagesBox.scrollTop =
+                    messagesBox.scrollHeight;
+
+            }
 
         }
 
 
-        // به‌روزرسانی وضعیت تیک یک پیام
+
+
 
         function updateMessageStatus(messageId, statusValue) {
 
@@ -2502,27 +2494,75 @@
 
                     else if (data.type === "message_history") {
 
-                        if (data.is_selected) {
+                        const isOlderPage =
+                            data.is_older_page === true;
 
-                            document.getElementById("messages").replaceChildren();
+                        // جلوگیری از اعمال پاسخ مربوط به گفت‌وگوی قبلی
+                        if (
+                            data.is_selected &&
+                            data.request_id !== currentHistoryRequestId
+                        ) {
+                            return;
+                        }
+
+                        if (
+                            isOlderPage &&
+                            (
+                                data.conversation_id !== currentConversationId ||
+                                data.request_id !== currentHistoryRequestId
+                            )
+                        ) {
+                            return;
+                        }
+
+                        const messagesBox =
+                            document.getElementById("messages");
+
+                        let previousScrollHeight = 0;
+                        let previousScrollTop = 0;
+
+                        if (isOlderPage) {
+
+                            previousScrollHeight =
+                                messagesBox.scrollHeight;
+
+                            previousScrollTop =
+                                messagesBox.scrollTop;
+
+                        } else if (data.is_selected) {
+
+                            messagesBox.replaceChildren();
+
+                            currentConversationId =
+                                data.conversation_id;
+
+                            currentConversationType =
+                                data.conversation_type || "private";
+
+                        } else {
+
+                            currentConversationType =
+                                data.conversation_type || "private";
+
+                            currentConversationId =
+                                data.conversation_id;
 
                         }
 
-                        currentConversationType = data.conversation_type || "private";
-
-                        // ذخیره شناسه گفت‌وگوی فعال
-
-                        currentConversationId = data.conversation_id;
-
-                        displayConversationTitle(data);
+                        if (!isOlderPage) {
+                            displayConversationTitle(data);
+                        }
 
                         if (Array.isArray(data.messages)) {
 
-                            data.messages.forEach(function(message) {
+                            const pageMessages = isOlderPage
+                                ? [...data.messages].reverse()
+                                : data.messages;
 
-                                // نمایش پیام تاریخچه
+                            pageMessages.forEach(function(message) {
 
-                                displayMessage(message);
+                                // پیام‌های قدیمی در بالای فهرست قرار می‌گیرند
+                                displayMessage(message, isOlderPage);
 
 
                                 // شناسایی پیام‌های ارسال‌شده توسط دیگران
@@ -2534,24 +2574,17 @@
                                     message.id
                                 ) {
 
-                                    // ذخیره شناسه پیام دریافتی
-
                                     receivedMessages.add(message.id);
 
-
                                     // ارسال رسید تحویل پیام تاریخچه
-
                                     if (
                                         socket &&
                                         socket.readyState === WebSocket.OPEN
                                     ) {
 
                                         socket.send(JSON.stringify({
-
                                             type: "message_delivered",
-
                                             message_id: message.id
-
                                         }));
 
                                     }
@@ -2560,14 +2593,43 @@
 
                             });
 
+                            // حفظ موقعیت اسکرول پس از درج پیام‌های قدیمی
+                            if (isOlderPage) {
 
-                            // ارسال رسید خواندن برای پیام‌های تاریخچه
+                                const heightDifference =
+                                    messagesBox.scrollHeight -
+                                    previousScrollHeight;
 
+                                messagesBox.scrollTop =
+                                    previousScrollTop + heightDifference;
+
+                            }
+
+                            // ارسال رسید خواندن پیام‌های تاریخچه
                             markVisibleMessagesAsRead();
 
                         }
 
+                        if (data.is_selected) {
+
+                            hasOlderMessages =
+                                data.has_more === true;
+
+                            if (data.oldest_cursor) {
+                                oldestMessageCursor =
+                                    data.oldest_cursor;
+                            }
+
+                        }
+
+                        if (isOlderPage) {
+                            olderHistoryLoading = false;
+                        }
+
                     }
+
+
+
 
 
                     // دریافت نتایج جست‌وجوی پیام‌ها
@@ -2997,9 +3059,54 @@
                 return;
             }
 
+            if (
+                !Number.isInteger(conversationId)
+                || conversationId <= 0
+            ) {
+                return;
+            }
+
+            historyRequestIdCounter += 1;
+            currentHistoryRequestId = historyRequestIdCounter;
+
+            currentConversationId = conversationId;
+
+            olderHistoryLoading = false;
+            hasOlderMessages = false;
+            oldestMessageCursor = null;
+
             socket.send(JSON.stringify({
                 type: "open_conversation",
-                conversation_id: conversationId
+                conversation_id: conversationId,
+                request_id: currentHistoryRequestId
+            }));
+
+        }
+
+
+        // درخواست بارگذاری پیام‌های قدیمی‌تر
+
+        function loadOlderMessages() {
+
+            if (
+                !socket
+                || socket.readyState !== WebSocket.OPEN
+                || !currentConversationId
+                || !currentHistoryRequestId
+                || !hasOlderMessages
+                || !oldestMessageCursor
+                || olderHistoryLoading
+            ) {
+                return;
+            }
+
+            olderHistoryLoading = true;
+
+            socket.send(JSON.stringify({
+                type: "load_older_messages",
+                conversation_id: currentConversationId,
+                request_id: currentHistoryRequestId,
+                cursor: oldestMessageCursor
             }));
 
         }
@@ -4099,6 +4206,20 @@
             }
         );
 
+
+
+        // بارگذاری خودکار تاریخچه هنگام رسیدن به بالای پیام‌ها
+
+        document.getElementById("messages").addEventListener(
+            "scroll",
+            function() {
+
+                if (this.scrollTop <= 60) {
+                    loadOlderMessages();
+                }
+
+            }
+        );
 
     </script>
 

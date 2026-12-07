@@ -30,6 +30,52 @@ def get_connection():
     )
 
 
+class ConversationMembershipError(ValueError):
+    """Raised when a sender is not a member of the conversation."""
+
+
+def _lock_conversation_and_require_member(cursor, conversation_id, user_id):
+    """
+    Serialize message creation against membership changes.
+
+    Group membership mutations lock the conversation row first.
+    Message creation follows the same lock order.
+    """
+
+    cursor.execute(
+        """
+        SELECT id
+        FROM conversations
+        WHERE id = %s
+        FOR UPDATE
+        """,
+        (conversation_id,)
+    )
+
+    conversation = cursor.fetchone()
+
+    if conversation is None:
+        raise ConversationMembershipError(
+            "گفت‌وگو وجود ندارد یا دسترسی به آن مجاز نیست."
+        )
+
+    cursor.execute(
+        """
+        SELECT 1
+        FROM conversation_members
+        WHERE conversation_id = %s
+          AND user_id = %s
+        FOR UPDATE
+        """,
+        (conversation_id, user_id)
+    )
+
+    if cursor.fetchone() is None:
+        raise ConversationMembershipError(
+            "عضویت شما در این گفت‌وگو تأیید نشد."
+        )
+
+
 # دریافت شناسه کاربر با نام کاربری
 def get_user_id(username):
 
@@ -93,7 +139,65 @@ def register_user(username, password_hash, full_name):
         connection.close()
 
 
+# دریافت نسخه فعلی نشست کاربر
+def get_user_session_version(user_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT session_version
+                FROM users
+                WHERE id = %s
+                """,
+                (user_id,)
+            )
+
+            result = cursor.fetchone()
+
+            return result[0] if result else None
+
+    finally:
+
+        connection.close()
+
+
 # دریافت اطلاعات کاربر با نام کاربری
+# دریافت وضعیت احراز هویت کاربر از دیتابیس
+def get_user_auth_state(user_id):
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT session_version, role, account_status
+                FROM users
+                WHERE id = %s
+                """,
+                (user_id,)
+            )
+
+            result = cursor.fetchone()
+
+            if result is None:
+                return None
+
+            return {
+                "session_version": result[0],
+                "role": result[1],
+                "account_status": result[2]
+            }
+
+    finally:
+        connection.close()
+
+
 def get_user_by_username(username):
 
     connection = get_connection()
@@ -104,7 +208,15 @@ def get_user_by_username(username):
 
             cursor.execute(
                 """
-                SELECT id, username, password_hash, full_name, profile_image
+                SELECT
+                    id,
+                    username,
+                    password_hash,
+                    full_name,
+                    profile_image,
+                    session_version,
+                    role,
+                    account_status
                 FROM users
                 WHERE username = %s
                 """,
@@ -121,7 +233,10 @@ def get_user_by_username(username):
                 "username": result[1],
                 "password_hash": result[2],
                 "full_name": result[3],
-                "profile_image": result[4]
+                "profile_image": result[4],
+                "session_version": result[5],
+                "role": result[6],
+                "account_status": result[7]
             }
 
     finally:
@@ -165,7 +280,7 @@ def update_user_full_name(user_id, full_name):
 
 
 
-# تغییر هش رمز عبور کاربر
+# تغییر رمز عبور و باطل‌سازی نشست‌های قبلی در یک تراکنش
 def update_user_password_hash(user_id, password_hash):
 
     connection = get_connection()
@@ -177,20 +292,93 @@ def update_user_password_hash(user_id, password_hash):
             cursor.execute(
                 """
                 UPDATE users
-                SET password_hash = %s
+                SET
+                    password_hash = %s,
+                    session_version = session_version + 1
                 WHERE id = %s
                 """,
                 (password_hash, user_id)
             )
 
+            if cursor.rowcount != 1:
+                connection.rollback()
+                return None
+
+            cursor.execute(
+                """
+                SELECT session_version
+                FROM users
+                WHERE id = %s
+                """,
+                (user_id,)
+            )
+
+            result = cursor.fetchone()
+
+            if result is None:
+                connection.rollback()
+                return None
+
+            new_version = result[0]
             connection.commit()
 
-            return cursor.rowcount == 1
+            return new_version
 
     except Exception:
 
         connection.rollback()
+        raise
 
+    finally:
+
+        connection.close()
+
+
+# افزایش نسخه نشست برای خروج از همه نشست‌های قبلی
+def increment_user_session_version(user_id):
+
+    connection = get_connection()
+
+    try:
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE users
+                SET session_version = session_version + 1
+                WHERE id = %s
+                """,
+                (user_id,)
+            )
+
+            if cursor.rowcount != 1:
+                connection.rollback()
+                return None
+
+            cursor.execute(
+                """
+                SELECT session_version
+                FROM users
+                WHERE id = %s
+                """,
+                (user_id,)
+            )
+
+            result = cursor.fetchone()
+
+            if result is None:
+                connection.rollback()
+                return None
+
+            new_version = result[0]
+            connection.commit()
+
+            return new_version
+
+    except Exception:
+
+        connection.rollback()
         raise
 
     finally:
@@ -214,7 +402,9 @@ def get_all_users():
                     username,
                     full_name,
                     last_seen,
-                    profile_image
+                    profile_image,
+                    role,
+                    account_status
                 FROM users
                 ORDER BY username
                 """
@@ -231,7 +421,9 @@ def get_all_users():
                     "username": row[1],
                     "full_name": row[2],
                     "last_seen": row[3],
-                    "profile_image": row[4]
+                    "profile_image": row[4],
+                    "role": row[5],
+                    "account_status": row[6]
                 })
 
             return users
@@ -596,6 +788,12 @@ def save_message(
     try:
         with connection.cursor() as cursor:
 
+            _lock_conversation_and_require_member(
+                cursor,
+                conversation_id,
+                sender_id
+            )
+
             validate_reply_target(
                 cursor,
                 conversation_id,
@@ -734,63 +932,155 @@ def edit_message(message_id, sender_id, conversation_id, new_content):
 
 def delete_message(message_id, sender_id, conversation_id):
 
+    # جدول صف باید پیش از شروع تراکنش اصلی وجود داشته باشد.
+    ensure_attachment_cleanup_queue()
+
     connection = get_connection()
 
     try:
-
         with connection.cursor() as cursor:
+
+            # ترتیب قفل: conversation -> message -> dependent rows
+            cursor.execute(
+                """
+                SELECT id
+                FROM conversations
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (conversation_id,)
+            )
+
+            if cursor.fetchone() is None:
+                connection.rollback()
+                return False
 
             cursor.execute(
                 """
-                UPDATE messages
-
-                SET deleted_at = NOW()
-
-                WHERE
-                    id = %s
-                    AND sender_id = %s
-                    AND conversation_id = %s
-                    AND deleted_at IS NULL
-                    AND expires_at > NOW()
+                SELECT id
+                FROM messages
+                WHERE id = %s
+                  AND sender_id = %s
+                  AND conversation_id = %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
+                FOR UPDATE
                 """,
-                (
-                    message_id,
-                    sender_id,
-                    conversation_id
-                )
+                (message_id, sender_id, conversation_id)
             )
 
-            affected_rows = cursor.rowcount
+            if cursor.fetchone() is None:
+                connection.rollback()
+                return False
+
+            # ثبت نام فایل‌ها در صف پیش از حذف metadata
+            cursor.execute(
+                """
+                INSERT IGNORE INTO attachment_cleanup_queue
+                    (stored_name)
+                SELECT stored_name
+                FROM message_attachments
+                WHERE message_id = %s
+                  AND stored_name <> ''
+                """,
+                (message_id,)
+            )
+
+            # حذف نرم پیام
+            cursor.execute(
+                """
+                UPDATE messages
+                SET deleted_at = NOW()
+                WHERE id = %s
+                  AND sender_id = %s
+                  AND conversation_id = %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
+                """,
+                (message_id, sender_id, conversation_id)
+            )
+
+            if cursor.rowcount != 1:
+                connection.rollback()
+                return False
+
+            # حذف داده‌های وابسته در همان تراکنش
+            cursor.execute(
+                """
+                DELETE FROM notifications
+                WHERE message_id = %s
+                  AND conversation_id = %s
+                """,
+                (message_id, conversation_id)
+            )
+
+            cursor.execute(
+                """
+                DELETE FROM message_receipts
+                WHERE message_id = %s
+                """,
+                (message_id,)
+            )
+
+            cursor.execute(
+                """
+                DELETE FROM message_reactions
+                WHERE message_id = %s
+                """,
+                (message_id,)
+            )
+
+            cursor.execute(
+                """
+                DELETE FROM message_attachments
+                WHERE message_id = %s
+                """,
+                (message_id,)
+            )
 
         connection.commit()
-
-        return affected_rows > 0
+        return True
 
     except Exception:
-
         connection.rollback()
-
         raise
 
     finally:
-
         connection.close()
-
-
 
 
 # دریافت تاریخچه پیام‌های منقضی‌نشده
 
-def get_conversation_messages(conversation_id):
+def get_conversation_messages(
+    conversation_id,
+    limit=50,
+    before_created_at=None,
+    before_message_id=None
+):
+    if (
+        not isinstance(limit, int)
+        or isinstance(limit, bool)
+        or limit < 1
+        or limit > 100
+    ):
+        raise ValueError("Invalid history page limit")
+
+    if (before_created_at is None) != (before_message_id is None):
+        raise ValueError("Incomplete history cursor")
+
+    if before_message_id is not None and (
+        not isinstance(before_message_id, int)
+        or isinstance(before_message_id, bool)
+        or before_message_id <= 0
+    ):
+        raise ValueError("Invalid history cursor message ID")
 
     connection = get_connection()
 
     try:
-
         with connection.cursor() as cursor:
 
-            cursor.execute(
-                """
+            query = """
                 SELECT
                     messages.id,
                     messages.sender_id,
@@ -806,10 +1096,8 @@ def get_conversation_messages(conversation_id):
                     CASE
                         WHEN messages.reply_to_message_id IS NULL
                             THEN NULL
-
                         WHEN reply.id IS NULL
                             THEN 'پیام حذف شده یا منقضی شده'
-
                         ELSE reply.content
                     END AS reply_to_content,
 
@@ -844,18 +1132,43 @@ def get_conversation_messages(conversation_id):
                 WHERE messages.conversation_id = %s
                   AND messages.expires_at > NOW()
                   AND messages.deleted_at IS NULL
+            """
 
-                ORDER BY messages.created_at ASC
-                """,
-                (conversation_id,)
-            )
+            params = [conversation_id]
 
+            if before_created_at is not None:
+                query += """
+                  AND (
+                      messages.created_at < %s
+                      OR (
+                          messages.created_at = %s
+                          AND messages.id < %s
+                      )
+                  )
+                """
+
+                params.extend([
+                    before_created_at,
+                    before_created_at,
+                    before_message_id
+                ])
+
+            query += """
+                ORDER BY messages.created_at DESC, messages.id DESC
+                LIMIT %s
+            """
+
+            params.append(limit + 1)
+
+            cursor.execute(query, tuple(params))
             results = cursor.fetchall()
+
+            has_more = len(results) > limit
+            results = results[:limit]
 
             messages = []
 
             for row in results:
-
                 messages.append({
                     "id": row[0],
                     "sender_id": row[1],
@@ -873,12 +1186,12 @@ def get_conversation_messages(conversation_id):
                     "profile_image": row[13]
                 })
 
-            return messages
+            messages.reverse()
+
+            return messages, has_more
 
     finally:
-
         connection.close()
-
 
 
 
@@ -1275,60 +1588,78 @@ def mark_message_delivered(message_id, user_id):
     connection = get_connection()
 
     try:
-
         with connection.cursor() as cursor:
 
             cursor.execute(
                 """
-                INSERT INTO message_receipts (
-                    message_id,
-                    user_id,
-                    delivered_at
-                )
-
-                SELECT
-                    m.id,
-                    %s,
-                    NOW()
-
-                FROM messages AS m
-
-                JOIN conversation_members AS cm
-                    ON m.conversation_id = cm.conversation_id
-
-                WHERE
-                    m.id = %s
-                    AND cm.user_id = %s
-                    AND m.sender_id != %s
-                    AND m.deleted_at IS NULL
-                    AND m.expires_at > NOW()
-
-                ON DUPLICATE KEY UPDATE
-                    delivered_at = COALESCE(
-                        delivered_at,
-                        NOW()
-                    )
+                SELECT conversation_id
+                FROM messages
+                WHERE id = %s
+                  AND sender_id != %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
                 """,
-                (
-                    user_id,
-                    message_id,
-                    user_id,
-                    user_id
-                )
+                (message_id, user_id)
             )
 
-        connection.commit()
+            row = cursor.fetchone()
 
-        return True
+            if row is None:
+                connection.rollback()
+                return False
+
+            conversation_id = row[0]
+
+            _lock_conversation_and_require_member(
+                cursor, conversation_id, user_id
+            )
+
+            # قفل مجدد و اعتبارسنجی پیام پس از قفل گفت‌وگو و عضویت
+            cursor.execute(
+                """
+                SELECT id
+                FROM messages
+                WHERE id = %s
+                  AND conversation_id = %s
+                  AND sender_id != %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
+                FOR UPDATE
+                """,
+                (message_id, conversation_id, user_id)
+            )
+
+            if cursor.fetchone() is None:
+                connection.rollback()
+                return False
+
+            cursor.execute(
+                """
+                INSERT INTO message_receipts
+                    (message_id, user_id, delivered_at)
+                VALUES (%s, %s, NOW())
+                ON DUPLICATE KEY UPDATE
+                    delivered_at = COALESCE(delivered_at, NOW())
+                """,
+                (message_id, user_id)
+            )
+
+            saved = cursor.rowcount > 0
+
+        connection.commit()
+        return saved
+
+    except ConversationMembershipError:
+        connection.rollback()
+        return False
 
     except Exception:
-
         connection.rollback()
         raise
 
     finally:
-
         connection.close()
+
 
 
 
@@ -1338,69 +1669,76 @@ def mark_message_read(message_id, user_id):
     connection = get_connection()
 
     try:
-
         with connection.cursor() as cursor:
 
             cursor.execute(
                 """
-                INSERT INTO message_receipts (
-                    message_id,
-                    user_id,
-                    delivered_at,
-                    read_at
-                )
-
-                SELECT
-                    m.id,
-                    %s,
-                    NOW(),
-                    NOW()
-
-                FROM messages AS m
-
-                JOIN conversation_members AS cm
-                    ON m.conversation_id = cm.conversation_id
-
-                WHERE
-                    m.id = %s
-                    AND cm.user_id = %s
-                    AND m.sender_id != %s
-                    AND m.deleted_at IS NULL
-                    AND m.expires_at > NOW()
-
-                ON DUPLICATE KEY UPDATE
-
-                    delivered_at = COALESCE(
-                        delivered_at,
-                        NOW()
-                    ),
-
-                    read_at = COALESCE(
-                        read_at,
-                        NOW()
-                    )
+                SELECT conversation_id
+                FROM messages
+                WHERE id = %s
+                  AND sender_id != %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
                 """,
-                (
-                    user_id,
-                    message_id,
-                    user_id,
-                    user_id
-                )
+                (message_id, user_id)
             )
 
-            affected_rows = cursor.rowcount
+            row = cursor.fetchone()
+
+            if row is None:
+                connection.rollback()
+                return False
+
+            conversation_id = row[0]
+
+            _lock_conversation_and_require_member(
+                cursor, conversation_id, user_id
+            )
+
+            cursor.execute(
+                """
+                SELECT id
+                FROM messages
+                WHERE id = %s
+                  AND conversation_id = %s
+                  AND sender_id != %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
+                FOR UPDATE
+                """,
+                (message_id, conversation_id, user_id)
+            )
+
+            if cursor.fetchone() is None:
+                connection.rollback()
+                return False
+
+            cursor.execute(
+                """
+                INSERT INTO message_receipts
+                    (message_id, user_id, delivered_at, read_at)
+                VALUES (%s, %s, NOW(), NOW())
+                ON DUPLICATE KEY UPDATE
+                    delivered_at = COALESCE(delivered_at, NOW()),
+                    read_at = COALESCE(read_at, NOW())
+                """,
+                (message_id, user_id)
+            )
+
+            saved = cursor.rowcount > 0
 
         connection.commit()
+        return saved
 
-        return affected_rows > 0
+    except ConversationMembershipError:
+        connection.rollback()
+        return False
 
     except Exception:
-
         connection.rollback()
         raise
 
     finally:
-
         connection.close()
 
 
@@ -1690,6 +2028,12 @@ def save_message_with_attachment(
 
         with connection.cursor() as cursor:
 
+            _lock_conversation_and_require_member(
+                cursor,
+                conversation_id,
+                sender_id
+            )
+
             validate_reply_target(
                 cursor,
                 conversation_id,
@@ -1865,153 +2209,110 @@ def get_conversation_info(conversation_id):
         connection.close()
 
 
+def _validate_group_title_for_db(value):
+    """Validate and normalize group titles at the database boundary."""
+    if not isinstance(value, str):
+        raise ValueError("نام گروه باید متن معتبر باشد.")
+
+    if any(
+        ord(char) < 32
+        or 127 <= ord(char) <= 159
+        or ord(char) in (0x2028, 0x2029)
+        for char in value
+    ):
+        raise ValueError("نام گروه نباید شامل کاراکترهای کنترلی یا خط جدید باشد.")
+
+    title = value.strip()
+
+    if not title:
+        raise ValueError("نام گروه الزامی است.")
+
+    if len(title) > 100:
+        raise ValueError("نام گروه حداکثر ۱۰۰ کاراکتر باشد.")
+
+    return title
+
+
 def create_group_conversation(creator_id, title, member_ids):
-
-    member_ids = list(dict.fromkeys(
-        [creator_id] + list(member_ids)
-    ))
-
+    title = _validate_group_title_for_db(title)
+    member_ids = list(dict.fromkeys([creator_id] + list(member_ids)))
     connection = get_connection()
 
     try:
-
         with connection.cursor() as cursor:
-
-            placeholders = ",".join(
-                ["%s"] * len(member_ids)
-            )
-
+            placeholders = ",".join(["%s"] * len(member_ids))
             cursor.execute(
-                f"""
-                SELECT id
-                FROM users
-                WHERE id IN ({placeholders})
-                """,
+                f"SELECT id FROM users WHERE id IN ({placeholders})",
                 tuple(member_ids)
             )
-
-            existing_ids = {
-                row[0] for row in cursor.fetchall()
-            }
+            existing_ids = {row[0] for row in cursor.fetchall()}
 
             if existing_ids != set(member_ids):
-                raise ValueError(
-                    "یک یا چند کاربر در دیتابیس وجود ندارند."
-                )
+                raise ValueError("یک یا چند کاربر در دیتابیس وجود ندارند.")
 
             cursor.execute(
                 """
                 INSERT INTO conversations (
-                    conversation_type,
-                    title
+                    conversation_type, title, owner_user_id
                 )
-                VALUES ('group', %s)
+                VALUES ('group', %s, %s)
                 """,
-                (title,)
+                (title, creator_id)
             )
-
             conversation_id = cursor.lastrowid
 
             cursor.executemany(
                 """
-                INSERT INTO conversation_members (
-                    conversation_id,
-                    user_id
-                )
+                INSERT INTO conversation_members (conversation_id, user_id)
                 VALUES (%s, %s)
                 """,
-                [
-                    (conversation_id, member_id)
-                    for member_id in member_ids
-                ]
+                [(conversation_id, member_id) for member_id in member_ids]
             )
 
         connection.commit()
-
         return conversation_id
 
     except Exception:
-
         connection.rollback()
         raise
-
     finally:
-
         connection.close()
 
 
 def add_group_members(conversation_id, actor_id, member_ids):
-
     member_ids = list(dict.fromkeys(member_ids))
-
     connection = get_connection()
 
     try:
-
         with connection.cursor() as cursor:
-
             cursor.execute(
                 """
-                SELECT conversation_type
+                SELECT conversation_type, owner_user_id
                 FROM conversations
                 WHERE id = %s
+                FOR UPDATE
                 """,
                 (conversation_id,)
             )
-
             conversation = cursor.fetchone()
 
-            if (
-                conversation is None
-                or conversation[0] != "group"
-            ):
+            if conversation is None or conversation[0] != "group":
                 return False
-
-            # اولین عضو ثبت‌شده، سازنده گروه است.
-
-            cursor.execute(
-                """
-                SELECT user_id
-                FROM conversation_members
-                WHERE conversation_id = %s
-                ORDER BY id ASC
-                LIMIT 1
-                """,
-                (conversation_id,)
-            )
-
-            creator = cursor.fetchone()
-
-            if (
-                creator is None
-                or creator[0] != actor_id
-            ):
+            if conversation[1] != actor_id:
                 return False
-
             if not member_ids:
+                connection.commit()
                 return True
 
-            placeholders = ",".join(
-                ["%s"] * len(member_ids)
-            )
-
+            placeholders = ",".join(["%s"] * len(member_ids))
             cursor.execute(
-                f"""
-                SELECT id
-                FROM users
-                WHERE id IN ({placeholders})
-                """,
+                f"SELECT id FROM users WHERE id IN ({placeholders})",
                 tuple(member_ids)
             )
-
-            existing_ids = {
-                row[0] for row in cursor.fetchall()
-            }
+            existing_ids = {row[0] for row in cursor.fetchall()}
 
             if existing_ids != set(member_ids):
-                raise ValueError(
-                    "یک یا چند کاربر در دیتابیس وجود ندارند."
-                )
+                raise ValueError("یک یا چند کاربر در دیتابیس وجود ندارند.")
 
             cursor.execute(
                 """
@@ -2021,44 +2322,29 @@ def add_group_members(conversation_id, actor_id, member_ids):
                 """,
                 (conversation_id,)
             )
-
-            current_members = {
-                row[0] for row in cursor.fetchall()
-            }
+            current_members = {row[0] for row in cursor.fetchall()}
 
             new_members = [
-                member_id
-                for member_id in member_ids
+                member_id for member_id in member_ids
                 if member_id not in current_members
             ]
 
             if new_members:
-
                 cursor.executemany(
                     """
-                    INSERT INTO conversation_members (
-                        conversation_id,
-                        user_id
-                    )
+                    INSERT INTO conversation_members (conversation_id, user_id)
                     VALUES (%s, %s)
                     """,
-                    [
-                        (conversation_id, member_id)
-                        for member_id in new_members
-                    ]
+                    [(conversation_id, member_id) for member_id in new_members]
                 )
 
         connection.commit()
-
         return True
 
     except Exception:
-
         connection.rollback()
         raise
-
     finally:
-
         connection.close()
 
 
@@ -2096,6 +2382,57 @@ def create_notification(
 
         with connection.cursor() as cursor:
 
+            # قفل گفت‌وگو برای هماهنگی با حذف پیام و تغییر عضویت
+            cursor.execute(
+                """
+                SELECT id
+                FROM conversations
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (conversation_id,)
+            )
+
+            if cursor.fetchone() is None:
+                connection.commit()
+                return None
+
+            # بررسی عضویت گیرنده
+            cursor.execute(
+                """
+                SELECT 1
+                FROM conversation_members
+                WHERE conversation_id = %s
+                  AND user_id = %s
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (conversation_id, recipient_id)
+            )
+
+            if cursor.fetchone() is None:
+                connection.commit()
+                return None
+
+            # قفل پیام و جلوگیری از اعلان برای پیام حذف‌شده یا منقضی
+            cursor.execute(
+                """
+                SELECT id
+                FROM messages
+                WHERE id = %s
+                  AND conversation_id = %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
+                FOR UPDATE
+                """,
+                (message_id, conversation_id)
+            )
+
+            if cursor.fetchone() is None:
+                connection.commit()
+                return None
+
+            # ایجاد اعلان با جلوگیری از رکورد تکراری
             cursor.execute(
                 """
                 INSERT INTO notifications (
@@ -2139,6 +2476,7 @@ def create_notification(
 
 # دریافت اعلان‌های یک کاربر
 
+
 def get_user_notifications(
     user_id,
     limit=50,
@@ -2180,6 +2518,16 @@ def get_user_notifications(
                     ON c.id = n.conversation_id
 
                 WHERE n.recipient_id = %s
+
+                  AND (
+                      c.conversation_type <> 'group'
+                      OR EXISTS (
+                          SELECT 1
+                          FROM conversation_members cm
+                          WHERE cm.conversation_id = n.conversation_id
+                            AND cm.user_id = n.recipient_id
+                      )
+                  )
             """
 
             params = [user_id]
@@ -2226,7 +2574,37 @@ def get_user_notifications(
         connection.close()
 
 
-# شمارش اعلان‌های خوانده‌نشده
+
+def get_unread_private_message_counts(user_id):
+    """Count unread private notifications grouped by sender."""
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT n.sender_id, COUNT(*)
+                FROM notifications n
+                INNER JOIN conversations c
+                    ON c.id = n.conversation_id
+                WHERE n.recipient_id = %s
+                  AND n.read_at IS NULL
+                  AND c.conversation_type = 'private'
+                  AND n.sender_id IS NOT NULL
+                GROUP BY n.sender_id
+                """,
+                (user_id,)
+            )
+
+            return {
+                int(row[0]): int(row[1])
+                for row in cursor.fetchall()
+            }
+
+    finally:
+        connection.close()
+
 
 def get_unread_notification_count(user_id):
 
@@ -2239,9 +2617,21 @@ def get_unread_notification_count(user_id):
             cursor.execute(
                 """
                 SELECT COUNT(*)
-                FROM notifications
-                WHERE recipient_id = %s
-                  AND read_at IS NULL
+                FROM notifications n
+                INNER JOIN conversations c
+                    ON c.id = n.conversation_id
+                WHERE n.recipient_id = %s
+                  AND n.read_at IS NULL
+
+                  AND (
+                      c.conversation_type <> 'group'
+                      OR EXISTS (
+                          SELECT 1
+                          FROM conversation_members cm
+                          WHERE cm.conversation_id = n.conversation_id
+                            AND cm.user_id = n.recipient_id
+                      )
+                  )
                 """,
                 (user_id,)
             )
@@ -2254,8 +2644,6 @@ def get_unread_notification_count(user_id):
 
         connection.close()
 
-
-# خوانده‌شده کردن یک اعلان
 
 def mark_notification_read(notification_id, user_id):
 
@@ -2489,38 +2877,48 @@ def set_message_reaction(message_id, user_id, reaction):
     try:
         with connection.cursor() as cursor:
 
-            # بررسی پیام و عضویت کاربر
-            # قفل پیام برای جلوگیری از تغییرات هم‌زمان
             cursor.execute(
                 """
-                SELECT messages.id, messages.conversation_id
+                SELECT conversation_id
                 FROM messages
-
-                JOIN conversation_members
-                    ON conversation_members.conversation_id =
-                       messages.conversation_id
-
-                WHERE messages.id = %s
-                  AND conversation_members.user_id = %s
-                  AND messages.deleted_at IS NULL
-                  AND messages.expires_at > NOW()
-
-                LIMIT 1
-                FOR UPDATE
+                WHERE id = %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
                 """,
-                (message_id, user_id)
+                (message_id,)
             )
 
-            message_row = cursor.fetchone()
+            row = cursor.fetchone()
 
-            if message_row is None:
+            if row is None:
                 raise ValueError(
-                    "پیام پیدا نشد، منقضی شده یا شما عضو گفت‌وگو نیستید."
+                    "پیام پیدا نشد یا منقضی شده است."
                 )
 
-            conversation_id = message_row[1]
+            conversation_id = row[0]
 
-            # بررسی واکنش قبلی کاربر
+            _lock_conversation_and_require_member(
+                cursor, conversation_id, user_id
+            )
+
+            cursor.execute(
+                """
+                SELECT id
+                FROM messages
+                WHERE id = %s
+                  AND conversation_id = %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
+                FOR UPDATE
+                """,
+                (message_id, conversation_id)
+            )
+
+            if cursor.fetchone() is None:
+                raise ValueError(
+                    "پیام پیدا نشد یا منقضی شده است."
+                )
+
             cursor.execute(
                 """
                 SELECT reaction
@@ -2536,7 +2934,6 @@ def set_message_reaction(message_id, user_id, reaction):
 
             if existing is not None and existing[0] == reaction:
 
-                # انتخاب مجدد همان واکنش: حذف
                 cursor.execute(
                     """
                     DELETE FROM message_reactions
@@ -2550,17 +2947,11 @@ def set_message_reaction(message_id, user_id, reaction):
 
             else:
 
-                # ثبت واکنش جدید یا جایگزینی واکنش قبلی
                 cursor.execute(
                     """
                     INSERT INTO message_reactions
-                    (
-                        message_id,
-                        user_id,
-                        reaction
-                    )
+                        (message_id, user_id, reaction)
                     VALUES (%s, %s, %s)
-
                     ON DUPLICATE KEY UPDATE
                         reaction = VALUES(reaction),
                         created_at = CURRENT_TIMESTAMP
@@ -2568,11 +2959,7 @@ def set_message_reaction(message_id, user_id, reaction):
                     (message_id, user_id, reaction)
                 )
 
-                action = (
-                    "changed"
-                    if existing is not None
-                    else "added"
-                )
+                action = "changed" if existing is not None else "added"
 
         connection.commit()
 
@@ -2580,12 +2967,8 @@ def set_message_reaction(message_id, user_id, reaction):
             "conversation_id": conversation_id,
             "action": action,
             "message_id": message_id,
-            "reaction": (
-                None if action == "removed" else reaction
-            ),
-            "reactions": get_message_reactions([message_id])[
-                message_id
-            ]
+            "reaction": None if action == "removed" else reaction,
+            "reactions": get_message_reactions([message_id])[message_id]
         }
 
     except Exception:
@@ -2594,6 +2977,9 @@ def set_message_reaction(message_id, user_id, reaction):
 
     finally:
         connection.close()
+
+
+
 
 
 # حذف واکنش کاربر از یک پیام
@@ -2618,35 +3004,47 @@ def remove_message_reaction(message_id, user_id):
     try:
         with connection.cursor() as cursor:
 
-            # بررسی عضویت و معتبر بودن پیام
             cursor.execute(
                 """
-                SELECT messages.id, messages.conversation_id
+                SELECT conversation_id
                 FROM messages
-
-                JOIN conversation_members
-                    ON conversation_members.conversation_id =
-                       messages.conversation_id
-
-                WHERE messages.id = %s
-                  AND conversation_members.user_id = %s
-                  AND messages.deleted_at IS NULL
-                  AND messages.expires_at > NOW()
-
-                LIMIT 1
-                FOR UPDATE
+                WHERE id = %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
                 """,
-                (message_id, user_id)
+                (message_id,)
             )
 
-            message_row = cursor.fetchone()
+            row = cursor.fetchone()
 
-            if message_row is None:
+            if row is None:
                 raise ValueError(
-                    "پیام پیدا نشد، منقضی شده یا شما عضو گفت‌وگو نیستید."
+                    "پیام پیدا نشد یا منقضی شده است."
                 )
 
-            conversation_id = message_row[1]
+            conversation_id = row[0]
+
+            _lock_conversation_and_require_member(
+                cursor, conversation_id, user_id
+            )
+
+            cursor.execute(
+                """
+                SELECT id
+                FROM messages
+                WHERE id = %s
+                  AND conversation_id = %s
+                  AND deleted_at IS NULL
+                  AND expires_at > NOW()
+                FOR UPDATE
+                """,
+                (message_id, conversation_id)
+            )
+
+            if cursor.fetchone() is None:
+                raise ValueError(
+                    "پیام پیدا نشد یا منقضی شده است."
+                )
 
             cursor.execute(
                 """
@@ -2665,9 +3063,7 @@ def remove_message_reaction(message_id, user_id):
             "conversation_id": conversation_id,
             "removed": removed,
             "message_id": message_id,
-            "reactions": get_message_reactions([message_id])[
-                message_id
-            ]
+            "reactions": get_message_reactions([message_id])[message_id]
         }
 
     except Exception:
@@ -2676,6 +3072,8 @@ def remove_message_reaction(message_id, user_id):
 
     finally:
         connection.close()
+
+
 
 
 
@@ -2736,4 +3134,714 @@ def update_user_profile_image(user_id, profile_image):
 
     finally:
 
+        connection.close()
+
+
+
+# STAGE 33.8 GROUP MANAGEMENT FUNCTIONS
+
+def get_group_details(conversation_id):
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, conversation_type, title, owner_user_id
+                FROM conversations
+                WHERE id = %s
+                """,
+                (conversation_id,)
+            )
+            row = cursor.fetchone()
+
+            if row is None:
+                return None
+
+            return {
+                "conversation_id": row[0],
+                "conversation_type": row[1],
+                "title": row[2],
+                "creator_id": row[3],
+                "owner_user_id": row[3]
+            }
+    finally:
+        connection.close()
+
+
+def get_user_groups(user_id):
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    c.id,
+                    c.title,
+                    c.created_at,
+                    c.owner_user_id,
+                    COUNT(all_members.user_id) AS member_count
+                FROM conversations c
+                JOIN conversation_members mine
+                    ON mine.conversation_id = c.id
+                   AND mine.user_id = %s
+                LEFT JOIN conversation_members all_members
+                    ON all_members.conversation_id = c.id
+                WHERE c.conversation_type = 'group'
+                GROUP BY c.id, c.title, c.created_at, c.owner_user_id
+                ORDER BY c.id DESC
+                """,
+                (user_id,)
+            )
+
+            return [
+                {
+                    "conversation_id": row[0],
+                    "title": row[1],
+                    "created_at": row[2].isoformat() if row[2] else None,
+                    "creator_id": row[3],
+                    "owner_user_id": row[3],
+                    "member_count": row[4],
+                    "is_creator": row[3] == user_id
+                }
+                for row in cursor.fetchall()
+            ]
+    finally:
+        connection.close()
+
+
+def rename_group(conversation_id, actor_id, title):
+    title = _validate_group_title_for_db(title)
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT conversation_type, owner_user_id
+                FROM conversations
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (conversation_id,)
+            )
+            conversation = cursor.fetchone()
+
+            if conversation is None or conversation[0] != "group":
+                return "not_found"
+            if conversation[1] is None:
+                return "not_found"
+            if conversation[1] != actor_id:
+                return "forbidden"
+
+            cursor.execute(
+                """
+                UPDATE conversations
+                SET title = %s
+                WHERE id = %s AND conversation_type = 'group'
+                """,
+                (title, conversation_id)
+            )
+
+        connection.commit()
+        return "updated"
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def remove_group_member(conversation_id, actor_id, target_user_id):
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT conversation_type, owner_user_id
+                FROM conversations
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (conversation_id,)
+            )
+            conversation = cursor.fetchone()
+
+            if conversation is None or conversation[0] != "group":
+                return "not_found"
+
+            owner_id = conversation[1]
+
+            if owner_id is None:
+                return "not_found"
+
+            if owner_id != actor_id:
+                return "forbidden"
+
+            if target_user_id == owner_id:
+                return "owner_protected"
+
+            cursor.execute(
+                """
+                DELETE FROM conversation_members
+                WHERE conversation_id = %s
+                  AND user_id = %s
+                """,
+                (conversation_id, target_user_id)
+            )
+
+            if cursor.rowcount == 0:
+                return "member_not_found"
+
+            # حذف اعلان‌های قبلی عضو حذف‌شده
+            # در همان تراکنش حذف عضویت
+            cursor.execute(
+                """
+                DELETE FROM notifications
+                WHERE conversation_id = %s
+                  AND recipient_id = %s
+                """,
+                (conversation_id, target_user_id)
+            )
+
+        connection.commit()
+        return "removed"
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def leave_group(conversation_id, user_id):
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT conversation_type, owner_user_id
+                FROM conversations
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (conversation_id,)
+            )
+            conversation = cursor.fetchone()
+
+            if conversation is None or conversation[0] != "group":
+                return "not_found"
+
+            owner_id = conversation[1]
+
+            if owner_id is None:
+                return "not_found"
+
+            if owner_id == user_id:
+                return "owner_protected"
+
+            cursor.execute(
+                """
+                DELETE FROM conversation_members
+                WHERE conversation_id = %s
+                  AND user_id = %s
+                """,
+                (conversation_id, user_id)
+            )
+
+            if cursor.rowcount == 0:
+                return "not_member"
+
+            # حذف اعلان‌های قبلی عضو خارج‌شده
+            # در همان تراکنش حذف عضویت
+            cursor.execute(
+                """
+                DELETE FROM notifications
+                WHERE conversation_id = %s
+                  AND recipient_id = %s
+                """,
+                (conversation_id, user_id)
+            )
+
+        connection.commit()
+        return "left"
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def transfer_group_ownership(conversation_id, actor_id, target_user_id):
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT conversation_type, owner_user_id
+                FROM conversations
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (conversation_id,)
+            )
+            conversation = cursor.fetchone()
+
+            if conversation is None or conversation[0] != "group":
+                return "not_found"
+
+            current_owner_id = conversation[1]
+            if current_owner_id is None:
+                return "not_found"
+            if current_owner_id != actor_id:
+                return "forbidden"
+            if target_user_id == actor_id:
+                return "same_owner"
+
+            cursor.execute(
+                """
+                SELECT 1
+                FROM conversation_members
+                WHERE conversation_id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (conversation_id, target_user_id)
+            )
+            if cursor.fetchone() is None:
+                return "member_not_found"
+
+            cursor.execute(
+                """
+                UPDATE conversations
+                SET owner_user_id = %s
+                WHERE id = %s
+                  AND conversation_type = 'group'
+                  AND owner_user_id = %s
+                """,
+                (target_user_id, conversation_id, actor_id)
+            )
+
+            if cursor.rowcount != 1:
+                raise RuntimeError("تغییر مالکیت گروه انجام نشد.")
+
+        connection.commit()
+        return "transferred"
+
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+class RegistrationRequestConflict(ValueError):
+    """Raised when a username cannot be requested."""
+
+
+def create_registration_request(username, password_hash, full_name):
+
+    username = username.strip()
+    full_name = full_name.strip()
+
+    if not username or not full_name:
+        raise ValueError("نام کاربری و نام کامل الزامی هستند.")
+
+    if username.casefold() == "admin":
+        raise RegistrationRequestConflict(
+            "این نام کاربری قابل انتخاب نیست."
+        )
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                "SELECT id FROM users WHERE username = %s",
+                (username,)
+            )
+
+            if cursor.fetchone():
+                raise RegistrationRequestConflict(
+                    "این نام کاربری قبلاً ثبت شده است."
+                )
+
+            cursor.execute(
+                """
+                SELECT id
+                FROM registration_requests
+                WHERE pending_username = %s
+                """,
+                (username,)
+            )
+
+            if cursor.fetchone():
+                raise RegistrationRequestConflict(
+                    "درخواستی با این نام کاربری در انتظار بررسی است."
+                )
+
+            cursor.execute(
+                """
+                INSERT INTO registration_requests
+                    (username, password_hash, full_name)
+                VALUES (%s, %s, %s)
+                """,
+                (username, password_hash, full_name)
+            )
+
+            request_id = cursor.lastrowid
+            connection.commit()
+            return request_id
+
+    except pymysql.err.IntegrityError as error:
+        connection.rollback()
+        raise RegistrationRequestConflict(
+            "این نام کاربری قبلاً درخواست شده یا ثبت شده است."
+        ) from error
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# تعداد درخواست‌های عضویت در انتظار بررسی
+def get_pending_registration_count():
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT COUNT(*)
+                FROM registration_requests
+                WHERE status = 'pending'
+                """
+            )
+
+            return cursor.fetchone()[0]
+
+    finally:
+        connection.close()
+
+
+# دریافت فهرست درخواست‌های عضویت در انتظار بررسی
+def get_pending_registration_requests():
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, username, full_name, requested_at
+                FROM registration_requests
+                WHERE status = 'pending'
+                ORDER BY requested_at ASC, id ASC
+                """
+            )
+
+            rows = cursor.fetchall()
+
+            return [
+                {
+                    "id": row[0],
+                    "username": row[1],
+                    "full_name": row[2],
+                    "requested_at": row[3]
+                }
+                for row in rows
+            ]
+
+    finally:
+        connection.close()
+
+
+# تأیید درخواست عضویت و ایجاد حساب در یک تراکنش
+def approve_registration_request(request_id, reviewer_id):
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT username, password_hash, full_name, status
+                FROM registration_requests
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (request_id,)
+            )
+
+            request_row = cursor.fetchone()
+
+            if request_row is None:
+                raise ValueError("درخواست عضویت پیدا نشد.")
+
+            username, password_hash, full_name, status = request_row
+
+            if status != "pending":
+                raise ValueError("این درخواست قبلاً بررسی شده است.")
+
+            cursor.execute(
+                """
+                SELECT id
+                FROM users
+                WHERE username = %s
+                """,
+                (username,)
+            )
+
+            if cursor.fetchone():
+                raise ValueError("این نام کاربری قبلاً ثبت شده است.")
+
+            cursor.execute(
+                """
+                INSERT INTO users
+                    (username, password_hash, full_name, role, account_status)
+                VALUES (%s, %s, %s, 'user', 'active')
+                """,
+                (username, password_hash, full_name)
+            )
+
+            user_id = cursor.lastrowid
+
+            cursor.execute(
+                """
+                UPDATE registration_requests
+                SET
+                    status = 'approved',
+                    reviewed_at = NOW(),
+                    reviewed_by = %s
+                WHERE id = %s
+                  AND status = 'pending'
+                """,
+                (reviewer_id, request_id)
+            )
+
+            if cursor.rowcount != 1:
+                raise ValueError("تغییر وضعیت درخواست انجام نشد.")
+
+            connection.commit()
+
+            return user_id
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# رد درخواست عضویت
+def reject_registration_request(request_id, reviewer_id, rejection_reason=None):
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT status
+                FROM registration_requests
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (request_id,)
+            )
+
+            request_row = cursor.fetchone()
+
+            if request_row is None:
+                raise ValueError("درخواست عضویت پیدا نشد.")
+
+            if request_row[0] != "pending":
+                raise ValueError("این درخواست قبلاً بررسی شده است.")
+
+            cursor.execute(
+                """
+                UPDATE registration_requests
+                SET
+                    status = 'rejected',
+                    reviewed_at = NOW(),
+                    reviewed_by = %s,
+                    rejection_reason = %s
+                WHERE id = %s
+                  AND status = 'pending'
+                """,
+                (reviewer_id, rejection_reason, request_id)
+            )
+
+            if cursor.rowcount != 1:
+                raise ValueError("رد درخواست انجام نشد.")
+
+            connection.commit()
+
+            return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# ایجاد مستقیم حساب کاربری توسط مدیر
+def create_user_by_admin(username, password_hash, full_name):
+
+    username = username.strip()
+    full_name = full_name.strip()
+
+    if not username or not full_name:
+        raise ValueError("نام کاربری و نام نمایشی الزامی هستند.")
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                """
+                INSERT INTO users
+                    (username, password_hash, full_name, role, account_status)
+                VALUES (%s, %s, %s, 'user', 'active')
+                """,
+                (username, password_hash, full_name)
+            )
+
+            user_id = cursor.lastrowid
+
+            connection.commit()
+
+            return user_id
+
+    except pymysql.err.IntegrityError as error:
+        connection.rollback()
+        raise ValueError("این نام کاربری قبلاً ثبت شده است.") from error
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# تغییر وضعیت حساب با بررسی نقش مدیر و جلوگیری از قفل شدن سیستم
+def update_user_account_status(actor_id, target_user_id, new_status):
+
+    if new_status not in ("active", "disabled"):
+        raise ValueError("وضعیت حساب نامعتبر است.")
+
+    if actor_id == target_user_id:
+        raise ValueError("مدیر نمی‌تواند وضعیت حساب خودش را تغییر دهد.")
+
+    connection = get_connection()
+
+    try:
+        with connection.cursor() as cursor:
+
+            # قفل حساب درخواست‌دهنده و حساب هدف
+            cursor.execute(
+                """
+                SELECT id, role, account_status
+                FROM users
+                WHERE id IN (%s, %s)
+                ORDER BY id
+                FOR UPDATE
+                """,
+                (actor_id, target_user_id)
+            )
+
+            rows = cursor.fetchall()
+            accounts = {row[0]: row for row in rows}
+
+            actor = accounts.get(actor_id)
+            target = accounts.get(target_user_id)
+
+            if actor is None:
+                raise ValueError("حساب مدیر پیدا نشد.")
+
+            if target is None:
+                raise ValueError("حساب کاربر پیدا نشد.")
+
+            actor_role = actor[1]
+            target_role = target[1]
+            current_status = target[2]
+
+            if actor[2] != "active":
+                raise ValueError("حساب مدیر فعال نیست.")
+
+            if actor_role not in ("admin", "super_admin"):
+                raise PermissionError("دسترسی مدیریتی ندارید.")
+
+            if actor_role == "admin" and target_role != "user":
+                raise PermissionError(
+                    "مدیر عادی فقط می‌تواند کاربران عادی را مدیریت کند."
+                )
+
+            if current_status == new_status:
+                connection.commit()
+                return True
+
+            # جلوگیری از غیرفعال شدن آخرین مدیر فعال
+            if (
+                new_status == "disabled"
+                and target_role in ("admin", "super_admin")
+            ):
+
+                cursor.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM users
+                    WHERE role IN ('admin', 'super_admin')
+                      AND account_status = 'active'
+                    """
+                )
+
+                active_admin_count = cursor.fetchone()[0]
+
+                if active_admin_count <= 1:
+                    raise ValueError(
+                        "امکان غیرفعال کردن آخرین مدیر فعال وجود ندارد."
+                    )
+
+            cursor.execute(
+                """
+                UPDATE users
+                SET
+                    account_status = %s,
+                    session_version = session_version + 1
+                WHERE id = %s
+                """,
+                (new_status, target_user_id)
+            )
+
+            if cursor.rowcount != 1:
+                raise ValueError("تغییر وضعیت حساب انجام نشد.")
+
+            connection.commit()
+
+            return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
         connection.close()
