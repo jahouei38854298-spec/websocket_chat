@@ -25,6 +25,7 @@ venv_old/
 
 # Temporary and database files
 *.sql
+!docker/initdb/001_schema.sql
 *.sqlite3
 *.db
 
@@ -44,3 +45,14 @@ backups/
 
 # Application logs
 logs/
+
+# Docker environment template is safe to publish
+!.env.docker.example
+
+# Local backup and QA artifacts
+*.backup*
+*_before_*.py
+qa_*.py
+
+# Temporary HTML transfer artifact
+test_html_transfer.txt

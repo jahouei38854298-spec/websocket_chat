@@ -1,0 +1,13 @@
+:80 {
+    @frontend path / /test_v8.html
+
+    handle @frontend {
+        root * /srv
+        rewrite * /test_v8.html
+        file_server
+    }
+
+    handle {
+        reverse_proxy app:8000
+    }
+}
