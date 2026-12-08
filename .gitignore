@@ -56,3 +56,7 @@ qa_*.py
 
 # Temporary HTML transfer artifact
 test_html_transfer.txt
+
+# Local QA audit and test files
+test_*.py
+qa_audit_*/
